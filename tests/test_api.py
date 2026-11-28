@@ -1409,3 +1409,220 @@ def test_single_clip_render_failure_does_not_abort_remaining_clips(tmp_path: Pat
     assert [p.clip_id for p in completed.publish_jobs] == [f"{job.job_id}_clip_01", f"{job.job_id}_clip_03"]
     assert [p.title for p in completed.publish_jobs] == ["Clip 1", "Clip 3"]
     assert any("clip_02" in w and "skipped" in w for w in completed.warnings)
+
+
+def test_youtube_source_dedup_skips_existing_clips_across_tracking_params(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app.pipeline import canonical_source_key
+    from app.publisher import clips_overlap
+    from app.service import PipelineService
+
+    yt_watch = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=first_token&t=42"
+    yt_live = "https://youtube.com/live/dQw4w9WgXcQ?feature=share&si=live_token"
+    yt_short_url = "https://youtu.be/dQw4w9WgXcQ?si=second_token"
+    yt_shorts = "https://www.youtube.com/shorts/dQw4w9WgXcQ?si=shorts_token"
+    assert canonical_source_key(yt_watch) == "yt:dQw4w9WgXcQ"
+    assert canonical_source_key(yt_live) == "yt:dQw4w9WgXcQ"
+    assert canonical_source_key(yt_short_url) == "yt:dQw4w9WgXcQ"
+    assert canonical_source_key(yt_shorts) == "yt:dQw4w9WgXcQ"
+    assert canonical_source_key("https://example.com/vod.mp4?si=abc") == canonical_source_key(
+        "https://example.com/vod.mp4?utm_source=x"
+    )
+    assert clips_overlap(10.0, 40.0, 22.0, 52.0) is True
+    assert clips_overlap(10.0, 20.0, 19.0, 29.0) is True
+    assert clips_overlap(10.0, 40.0, 70.0, 100.0) is False
+
+    base_settings = _make_settings(tmp_path).model_copy(update={"DRY_RUN": False, "PREFER_QSV": False})
+    svc = PipelineService(base_settings)
+
+    tx = TranscriptResult(
+        language="en",
+        duration=260.0,
+        text="Alpha Beta Gamma",
+        segments=[TranscriptSegment(id=0, start=0.0, end=250.0, text="Alpha Beta Gamma")],
+        words=[
+            TranscriptWord(word="Alpha", start=12.0, end=13.0),
+            TranscriptWord(word="Beta", start=105.0, end=106.0),
+            TranscriptWord(word="Gamma", start=205.0, end=206.0),
+        ],
+    )
+
+    candidate_specs: list[tuple[str, float, float]] = [
+        ("clip_01", 10.0, 40.0),
+        ("clip_02", 100.0, 130.0),
+    ]
+    fail_ranges: set[tuple[float, float]] = {(100.0, 130.0)}
+    download_calls: list[tuple[float, float]] = []
+    render_calls: list[str] = []
+
+    def fake_ingest(source: str, work_dir: Path, *, settings=None) -> AudioIngestResult:
+        audio = work_dir / "ingest_audio.mp3"
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"ID3")
+        return AudioIngestResult(source=source, is_remote=True, audio_path=audio, duration=260.0, title="YT VOD")
+
+    def fake_select(transcript, metadata, cfg, max_clips=None, *, warnings_out=None):
+        return [
+            ClipCandidate(
+                clip_id=cid,
+                title=f"Title {cid}",
+                hook=f"Hook {cid}",
+                start=s,
+                end=e,
+                duration=e - s,
+                viral_score=90.0,
+                reason="Peak",
+            )
+            for cid, s, e in candidate_specs
+        ]
+
+    def fake_download(source, start, end, output_path: Path, *, settings=None) -> Path:
+        download_calls.append((float(start), float(end)))
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"raw")
+        return output_path
+
+    def fake_framing(video_path: Path, sample_fps: float = 1.0):
+        return [FramingDecision(start=0.0, end=30.0, mode="full_screen")]
+
+    def fake_ass(words, clip_start, clip_end, output_ass_path: Path, framing_mode="full_screen") -> Path:
+        output_ass_path.parent.mkdir(parents=True, exist_ok=True)
+        output_ass_path.write_text("[Script Info]\n", encoding="utf-8")
+        return output_ass_path
+
+    def fake_render(input_path, output_path: Path, framing_decisions, ass_path=None, **kwargs) -> RenderResult:
+        clip_id = str(kwargs.get("clip_id") or output_path.stem)
+        start, end = download_calls[-1]
+        if (start, end) in fail_ranges:
+            raise RuntimeError("Simulated mid-stream render failure")
+        render_calls.append(clip_id)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"mp4")
+        return RenderResult(
+            clip_id=clip_id,
+            output_path=str(output_path),
+            ass_path=str(ass_path) if ass_path else None,
+            width=1080,
+            height=1920,
+            duration=end - start,
+            encoder_used="libx264",
+            framing_mode="full_screen",
+            preview_frames=[],
+        )
+
+    monkeypatch.setattr("app.service.ingest_audio", fake_ingest)
+    monkeypatch.setattr("app.service.transcribe_audio", lambda *a, **kw: tx)
+    monkeypatch.setattr("app.service.select_viral_clips", fake_select)
+    monkeypatch.setattr("app.service.download_clip_section", fake_download)
+    monkeypatch.setattr("app.service.analyze_framing", fake_framing)
+    monkeypatch.setattr("app.service.generate_ass_subtitles", fake_ass)
+    monkeypatch.setattr("app.service.render_vertical_clip", fake_render)
+
+    # Prior dry_run=True execution must NOT block live (dry_run=False) rendering of the same ranges.
+    candidate_specs = [("clip_01", 10.0, 40.0)]
+    fail_ranges = set()
+    dry_job = svc.create_job(PipelineRequest(source=yt_watch, max_clips=3, dry_run=True, prefer_qsv=False))
+    dry_done = svc.run_job(dry_job.job_id)
+    assert dry_done.status == "completed"
+    assert len(dry_done.rendered_clips) == 1
+
+    # Live Run 1: clip_01 [10-40] succeeds & queues; clip_02 [100-130] fails before rendering.
+    download_calls.clear()
+    render_calls.clear()
+    candidate_specs = [("clip_01", 10.0, 40.0), ("clip_02", 100.0, 130.0)]
+    fail_ranges = {(100.0, 130.0)}
+    live_job1 = svc.create_job(PipelineRequest(source=yt_watch, max_clips=3, dry_run=False, prefer_qsv=False))
+    live_done1 = svc.run_job(live_job1.job_id)
+    assert live_done1.status == "completed"
+    assert [r.clip_id for r in live_done1.rendered_clips] == [f"{live_job1.job_id}_clip_01"]
+    assert live_done1.publish_jobs[0].source_key == "yt:dQw4w9WgXcQ"
+    assert live_done1.publish_jobs[0].clip_start == 10.0
+    assert live_done1.publish_jobs[0].clip_end == 40.0
+
+    # Mark Run 1's clip_01 as published and recreate service to test SQLite/disk persistence across restarts.
+    svc.queue.mark_succeeded(live_done1.publish_jobs[0].job_id, external_post_id="ext_1", dry_run=False)
+    svc_reloaded = PipelineService(base_settings)
+
+    # Live Run 2: same video via youtu.be with new ?si= param; clip_01 [12-41] overlaps [10-40] and must skip.
+    download_calls.clear()
+    render_calls.clear()
+    candidate_specs = [
+        ("clip_01", 12.0, 41.0),
+        ("clip_02", 100.0, 130.0),
+        ("clip_03", 200.0, 230.0),
+    ]
+    fail_ranges = set()
+    live_job2 = svc_reloaded.create_job(
+        PipelineRequest(source=yt_short_url, max_clips=3, dry_run=False, prefer_qsv=False)
+    )
+    live_done2 = svc_reloaded.run_job(live_job2.job_id)
+
+    assert live_done2.status == "completed"
+    assert download_calls == [(100.0, 130.0), (200.0, 230.0)]
+    assert render_calls == [f"{live_job2.job_id}_clip_02", f"{live_job2.job_id}_clip_03"]
+    assert [p.clip_id for p in live_done2.publish_jobs] == [
+        f"{live_job2.job_id}_clip_02",
+        f"{live_job2.job_id}_clip_03",
+    ]
+    assert any(
+        "Skipped duplicate clip [" in line and "(already rendered/published for this video)" in line
+        for line in live_done2.logs
+    )
+
+    # Live Run 3: all candidates overlap previously published/queued ranges -> skip all & complete cleanly.
+    download_calls.clear()
+    render_calls.clear()
+    candidate_specs = [
+        ("clip_01", 10.0, 40.0),
+        ("clip_02", 102.0, 131.0),
+        ("clip_03", 200.0, 230.0),
+    ]
+    live_job3 = svc_reloaded.create_job(PipelineRequest(source=yt_live, max_clips=3, dry_run=False, prefer_qsv=False))
+    live_done3 = svc_reloaded.run_job(live_job3.job_id)
+    assert live_done3.status == "completed"
+    assert download_calls == []
+    assert render_calls == []
+    assert live_done3.rendered_clips == []
+    assert live_done3.publish_jobs == []
+
+    all_queue_items = svc_reloaded.queue.list_items(limit=50)
+    live_items = [item for item in all_queue_items if not item.dry_run]
+    assert len(live_items) == 3
+    assert {item.source_key for item in live_items} == {"yt:dQw4w9WgXcQ"}
+
+    # Interrupted/failed job with a rendered clip not yet in publish_queue must also trigger dedup.
+    crashed_job = PipelineJobStatus(
+        job_id="job_crashed1",
+        source=yt_shorts,
+        stage="render",
+        status="failed",
+        dry_run=False,
+        candidates=[
+            ClipCandidate(
+                clip_id="job_crashed1_clip_01",
+                title="Crashed Clip",
+                hook="Hook",
+                start=240.0,
+                end=270.0,
+                duration=30.0,
+                viral_score=88.0,
+                reason="Peak",
+            )
+        ],
+        rendered_clips=[
+            RenderResult(
+                clip_id="job_crashed1_clip_01",
+                output_path=str(tmp_path / "crashed.mp4"),
+                width=1080,
+                height=1920,
+                duration=30.0,
+                encoder_used="libx264",
+                framing_mode="full_screen",
+            )
+        ],
+        error="Simulated crash before enqueue",
+    )
+    with svc_reloaded._lock:
+        svc_reloaded._jobs[crashed_job.job_id] = crashed_job
+    assert svc_reloaded.has_overlapping_clip("yt:dQw4w9WgXcQ", 242.0, 268.0, dry_run=False) is True

@@ -8,7 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from pydantic import BaseModel, Field
 
@@ -119,6 +119,43 @@ def extract_youtube_video_id(source: str) -> str | None:
     if len(path_parts) >= 2 and path_parts[0] in {"live", "shorts", "embed", "v"}:
         return path_parts[1]
     return None
+
+
+_IGNORED_QUERY_PARAMS = frozenset(
+    {"si", "feature", "pp", "ab_channel", "t", "start", "utm_source", "utm_medium", "utm_campaign"}
+)
+
+
+def canonical_source_key(source: str) -> str:
+    """Return a stable canonical identifier for a video URL or local path across tracking params."""
+    cleaned = (source or "").strip()
+    if not cleaned:
+        return ""
+
+    yt_id = extract_youtube_video_id(cleaned)
+    if yt_id:
+        return f"yt:{yt_id}"
+
+    if is_remote_url(cleaned):
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc.lower()
+        path = parsed.path.rstrip("/") or "/"
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        filtered_items: list[tuple[str, str]] = []
+        for k in sorted(qs.keys()):
+            if k.lower() in _IGNORED_QUERY_PARAMS or k.lower().startswith("utm_"):
+                continue
+            for v in sorted(qs[k]):
+                filtered_items.append((k, v))
+        normalized_query = urlencode(filtered_items)
+        return f"url:{urlunparse((scheme, netloc, path, '', normalized_query, ''))}"
+
+    try:
+        resolved = str(Path(cleaned).resolve())
+    except OSError:
+        resolved = cleaned
+    return f"file:{resolved.lower()}"
 
 
 def run_subprocess(

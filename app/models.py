@@ -92,6 +92,9 @@ class PublishItem(BaseModel):
     job_id: str
     clip_id: str
     pipeline_job_id: str | None = None
+    source_key: str | None = None
+    clip_start: float | None = None
+    clip_end: float | None = None
     video_path: str
     title: str = ""
     description: str = ""

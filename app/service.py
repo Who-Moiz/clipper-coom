@@ -25,6 +25,7 @@ from app.models import (
 )
 from app.pipeline import (
     align_clip_with_groq,
+    canonical_source_key,
     compute_auto_max_clips,
     download_clip_section,
     ingest_audio,
@@ -37,6 +38,7 @@ from app.publisher import (
     SECONDARY_ZERNIO_PLATFORMS,
     MultiPlatformPublisher,
     PublishQueue,
+    clips_overlap,
     compute_optimal_posting_hours,
     compute_tomorrow_first_optimal_slot,
     process_queue_batch,
@@ -334,6 +336,54 @@ class PipelineService:
         with self._lock:
             return sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
 
+    def has_overlapping_clip(
+        self,
+        source_key: str,
+        start: float,
+        end: float,
+        min_overlap_ratio: float = 0.5,
+        *,
+        dry_run: bool = False,
+        exclude_job_id: str | None = None,
+    ) -> bool:
+        """Return True if a rendered, queued, or published clip already covers [start, end] for source_key."""
+        normalized_key = str(source_key or "").strip()
+        if not normalized_key:
+            return False
+
+        exclude_dry_run = not dry_run
+        if self.queue.has_overlapping_clip(
+            normalized_key,
+            start,
+            end,
+            min_overlap_ratio=min_overlap_ratio,
+            exclude_dry_run=exclude_dry_run,
+        ):
+            return True
+
+        for prev_job in self.list_jobs():
+            if exclude_job_id is not None and prev_job.job_id == exclude_job_id:
+                continue
+            if exclude_dry_run and prev_job.dry_run:
+                continue
+            if canonical_source_key(prev_job.source) != normalized_key:
+                continue
+            rendered_ids = {render_res.clip_id for render_res in prev_job.rendered_clips}
+            if not rendered_ids:
+                continue
+            for prev_cand in prev_job.candidates:
+                if prev_cand.clip_id not in rendered_ids:
+                    continue
+                if clips_overlap(
+                    start,
+                    end,
+                    prev_cand.start,
+                    prev_cand.end,
+                    min_overlap_ratio=min_overlap_ratio,
+                ):
+                    return True
+        return False
+
     def run_job(self, job_id: str) -> PipelineJobStatus:
         """Execute all five pipeline stages synchronously (intended for background execution)."""
         job = self.get_job(job_id)
@@ -466,9 +516,26 @@ class PipelineService:
             caption_words = transcript.words or words_from_segments(transcript.segments)
             rendered_clips: list[RenderResult] = []
             publish_items: list[PublishItem] = []
+            source_key = canonical_source_key(job.source)
             failed_clip_count = 0
+            skipped_duplicate_count = 0
             last_clip_error: Exception | None = None
             for cand in candidates:
+                if self.has_overlapping_clip(
+                    source_key,
+                    cand.start,
+                    cand.end,
+                    dry_run=job.dry_run,
+                    exclude_job_id=job_id,
+                ):
+                    skipped_duplicate_count += 1
+                    dup_msg = (
+                        f"Skipped duplicate clip [{cand.start:.2f}s - {cand.end:.2f}s] "
+                        f"(already rendered/published for this video)"
+                    )
+                    logger.info("Job %s %s", job_id, dup_msg)
+                    self._append_log(job_id, dup_msg)
+                    continue
                 raw_section_path = work_dir / f"{cand.clip_id}_raw.mp4"
                 output_mp4 = job_settings.OUTPUT_DIR / f"{cand.clip_id}.mp4"
                 ass_path = job_settings.OUTPUT_DIR / f"{cand.clip_id}.ass"
@@ -538,6 +605,7 @@ class PipelineService:
 
                     queued_item = self._enqueue_rendered_clip(
                         pipeline_job_id=job_id,
+                        source_key=source_key,
                         candidate=cand,
                         render_res=render_res,
                         platforms=target_platforms,
@@ -582,6 +650,7 @@ class PipelineService:
                     continue
                 item = self._enqueue_rendered_clip(
                     pipeline_job_id=job_id,
+                    source_key=source_key,
                     candidate=cand,
                     render_res=render_res,
                     platforms=target_platforms,
@@ -589,7 +658,12 @@ class PipelineService:
                 )
                 finalized_items.append(item)
 
-            skip_note = f" ({failed_clip_count} failed/skipped)" if failed_clip_count else ""
+            skip_parts: list[str] = []
+            if failed_clip_count:
+                skip_parts.append(f"{failed_clip_count} failed/skipped")
+            if skipped_duplicate_count:
+                skip_parts.append(f"{skipped_duplicate_count} duplicate/skipped")
+            skip_note = f" ({', '.join(skip_parts)})" if skip_parts else ""
             self._update_job(job_id, publish_jobs=finalized_items)
             self._append_log(
                 job_id,
@@ -703,6 +777,7 @@ class PipelineService:
         self,
         *,
         pipeline_job_id: str,
+        source_key: str | None = None,
         candidate: ClipCandidate,
         render_res: RenderResult,
         platforms: list[str],
@@ -711,6 +786,9 @@ class PipelineService:
         return self.queue.enqueue(
             clip_id=candidate.clip_id,
             pipeline_job_id=pipeline_job_id,
+            source_key=source_key,
+            clip_start=candidate.start,
+            clip_end=candidate.end,
             video_path=render_res.output_path,
             caption=_build_clip_caption(candidate),
             title=candidate.title.strip(),

@@ -42,6 +42,25 @@ def _resolve_local_tz(local_tz: tzinfo | None = None) -> tzinfo:
     return datetime.now().astimezone().tzinfo or timezone.utc
 
 
+def clips_overlap(
+    start_a: float,
+    end_a: float,
+    start_b: float,
+    end_b: float,
+    *,
+    min_overlap_ratio: float = 0.5,
+    tolerance_seconds: float = 10.0,
+) -> bool:
+    """Return True if [start_a, end_a] overlaps [start_b, end_b] by >= min_overlap_ratio or within 10s edges."""
+    if abs(start_a - start_b) <= tolerance_seconds and abs(end_a - end_b) <= tolerance_seconds:
+        return True
+    inter = max(0.0, min(end_a, end_b) - max(start_a, start_b))
+    if inter <= 0.0:
+        return False
+    shortest = max(1e-6, min(end_a - start_a, end_b - start_b))
+    return (inter / shortest) >= min_overlap_ratio
+
+
 def _row_to_item(row: sqlite3.Row) -> PublishItem:
     keys = set(row.keys())
     tags = json.loads(row["tags_json"]) if row["tags_json"] else []
@@ -52,10 +71,15 @@ def _row_to_item(row: sqlite3.Row) -> PublishItem:
     next_retry_at = row["next_retry_at"]
     raw_next_attempt = row["next_attempt_at"] if "next_attempt_at" in keys else None
     next_attempt_at = raw_next_attempt if raw_next_attempt is not None else next_retry_at
+    raw_clip_start = row["clip_start"] if "clip_start" in keys else None
+    raw_clip_end = row["clip_end"] if "clip_end" in keys else None
     return PublishItem(
         job_id=row["job_id"],
         clip_id=row["clip_id"],
         pipeline_job_id=row["pipeline_job_id"] if "pipeline_job_id" in keys else None,
+        source_key=row["source_key"] if "source_key" in keys else None,
+        clip_start=float(raw_clip_start) if raw_clip_start is not None else None,
+        clip_end=float(raw_clip_end) if raw_clip_end is not None else None,
         video_path=row["video_path"],
         title=row["title"] if "title" in keys and row["title"] is not None else "",
         description=row["description"] if "description" in keys and row["description"] is not None else "",
@@ -149,6 +173,9 @@ class PublishQueue:
                     job_id TEXT PRIMARY KEY,
                     clip_id TEXT NOT NULL,
                     pipeline_job_id TEXT,
+                    source_key TEXT,
+                    clip_start REAL,
+                    clip_end REAL,
                     video_path TEXT NOT NULL,
                     title TEXT NOT NULL DEFAULT '',
                     description TEXT NOT NULL DEFAULT '',
@@ -182,6 +209,9 @@ class PublishQueue:
                 ("description", "TEXT NOT NULL DEFAULT ''"),
                 ("platform_results_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("pipeline_job_id", "TEXT"),
+                ("source_key", "TEXT"),
+                ("clip_start", "REAL"),
+                ("clip_end", "REAL"),
                 ("next_attempt_at", "TEXT"),
                 ("published_at", "TEXT"),
             ):
@@ -192,6 +222,7 @@ class PublishQueue:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_publish_queue_pipeline_job ON publish_queue(pipeline_job_id);"
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_publish_queue_source_key ON publish_queue(source_key);")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_publish_queue_status_retry ON publish_queue(status, next_retry_at);"
             )
@@ -286,6 +317,9 @@ class PublishQueue:
         platform_results: dict[str, dict[str, Any]] | None = None,
         pipeline_job_id: str | None = None,
         next_attempt_at: str | None = None,
+        source_key: str | None = None,
+        clip_start: float | None = None,
+        clip_end: float | None = None,
     ) -> PublishItem:
         """Persist a new publish item or return an existing item when deduplicating by clip_id."""
         if max_attempts < 1:
@@ -324,18 +358,23 @@ class PublishQueue:
                 conn.execute(
                     """
                     INSERT INTO publish_queue (
-                        job_id, clip_id, pipeline_job_id, video_path, title, description, caption, creator, game,
+                        job_id, clip_id, pipeline_job_id, source_key, clip_start, clip_end,
+                        video_path, title, description, caption, creator, game,
                         tags_json, platforms_json, status, attempts, max_attempts,
                         last_error, external_post_id, dry_run, platform_results_json, response_json,
                         next_retry_at, next_attempt_at, published_at, created_at, updated_at
                     ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?, NULL, ?, ?, NULL, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        'pending', 0, ?, NULL, NULL, ?, ?, NULL, ?, ?, NULL, ?, ?
                     )
                     """,
                     (
                         assigned_job_id,
                         clip_id,
                         pipeline_job_id,
+                        source_key,
+                        float(clip_start) if clip_start is not None else None,
+                        float(clip_end) if clip_end is not None else None,
                         str(video_path),
                         title,
                         description,
@@ -454,6 +493,47 @@ class PublishQueue:
             if row is None:
                 return (0, 0)
             return int(row["total_count"] or 0), int(row["unfinished_count"] or 0)
+
+    def has_overlapping_clip(
+        self,
+        source_key: str,
+        start: float,
+        end: float,
+        min_overlap_ratio: float = 0.5,
+        *,
+        exclude_dry_run: bool = True,
+    ) -> bool:
+        """Return True if any queued or published clip for source_key overlaps [start, end]."""
+        normalized_key = str(source_key or "").strip()
+        if not normalized_key:
+            return False
+
+        statuses = ("pending", "processing", "retry", "partial", "published")
+        if not exclude_dry_run:
+            statuses = (*statuses, "dry_run")
+        placeholders = ", ".join("?" for _ in statuses)
+        query = (
+            f"SELECT clip_start, clip_end FROM publish_queue "
+            f"WHERE source_key = ? "
+            f"AND clip_start IS NOT NULL AND clip_end IS NOT NULL "
+            f"AND status IN ({placeholders})"
+        )
+        params: list[Any] = [normalized_key, *statuses]
+        if exclude_dry_run:
+            query += " AND dry_run = 0"
+
+        with self._connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+        for row in rows:
+            if clips_overlap(
+                start,
+                end,
+                float(row["clip_start"]),
+                float(row["clip_end"]),
+                min_overlap_ratio=min_overlap_ratio,
+            ):
+                return True
+        return False
 
     def _count_published_today_conn(
         self,
