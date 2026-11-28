@@ -13,6 +13,7 @@ const state = {
   sourceQueue: [],
   publisherState: null,
   analyticsData: null,
+  bestTimesData: null,
   activeJobId: null,
   pollTimer: null,
   countdownTimer: null,
@@ -41,6 +42,8 @@ const el = {
   quotaBannerDetail: document.getElementById("quota-banner-detail"),
   resumePublishingBtn: document.getElementById("resume-publishing-btn"),
   queueModeNote: document.getElementById("queue-mode-note"),
+  queueDripRange: document.getElementById("queue-drip-range"),
+  dailyCapBadge: document.getElementById("daily-cap-badge"),
   queueNextSchedule: document.getElementById("queue-next-schedule"),
   jobForm: document.getElementById("job-form"),
   sourceInput: document.getElementById("source-input"),
@@ -83,6 +86,11 @@ const el = {
   analyticsNotices: document.getElementById("analytics-notices"),
   analyticsKpiGrid: document.getElementById("analytics-kpi-grid"),
   analyticsPlatformGrid: document.getElementById("analytics-platform-grid"),
+  bestTimesModeNote: document.getElementById("best-times-mode-note"),
+  bestTimesModeBadge: document.getElementById("best-times-mode-badge"),
+  bestTimesSamplesBadge: document.getElementById("best-times-samples-badge"),
+  bestTimesSummary: document.getElementById("best-times-summary"),
+  bestTimesChart: document.getElementById("best-times-chart"),
   analyticsVideoCount: document.getElementById("analytics-video-count"),
   analyticsTbody: document.getElementById("analytics-tbody"),
 };
@@ -180,8 +188,48 @@ function updateDryRunIndicators(dryRun) {
   }
 }
 
+function formatScheduledTimeLabel(isoStr) {
+  if (!isoStr) return "";
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return String(isoStr);
+  const now = new Date();
+  const timeStr = dt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const isToday =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  if (isToday) return timeStr;
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  const isTomorrow =
+    dt.getFullYear() === tomorrow.getFullYear() &&
+    dt.getMonth() === tomorrow.getMonth() &&
+    dt.getDate() === tomorrow.getDate();
+  if (isTomorrow) return `Tomorrow ${timeStr}`;
+  return `${dt.toLocaleDateString([], { month: "short", day: "numeric" })} ${timeStr}`;
+}
+
 function renderPublisherState() {
   const pState = state.publisherState;
+  const cfgMaxPerDay =
+    state.config && Number.isFinite(state.config.publish_max_per_day)
+      ? Number(state.config.publish_max_per_day)
+      : 14;
+  const maxPerDay =
+    pState && Number.isFinite(pState.publish_max_per_day)
+      ? Number(pState.publish_max_per_day)
+      : cfgMaxPerDay;
+  const pubToday = pState && Number.isFinite(pState.published_today) ? Number(pState.published_today) : 0;
+  const capReached = Boolean(pState && pState.daily_cap_reached);
+  const capDenominator = maxPerDay === 0 ? "Unlimited" : String(maxPerDay);
+
+  if (el.dailyCapBadge) {
+    el.dailyCapBadge.textContent = capReached
+      ? `Published Today: ${pubToday} / ${capDenominator} (Cap Reached)`
+      : `Published Today: ${pubToday} / ${capDenominator}`;
+    el.dailyCapBadge.classList.toggle("cap-reached", capReached);
+  }
+
   if (!pState) {
     el.quotaPauseBanner.classList.add("hidden");
     el.dripStatusBadge.className = "pill pill-muted";
@@ -204,19 +252,30 @@ function renderPublisherState() {
   }
 
   el.quotaPauseBanner.classList.add("hidden");
+  if (capReached) {
+    el.dripStatusBadge.className = "pill pill-warn";
+    if (pState.next_scheduled_at) {
+      const countdown = formatCountdown(pState.next_scheduled_at);
+      const localLabel = formatScheduledTimeLabel(pState.next_scheduled_at);
+      el.dripStatusLabel.textContent = `Daily Cap: Waiting (${localLabel})`;
+      el.queueNextSchedule.textContent = ` · Daily cap reached (${pubToday}/${capDenominator}) — waiting for tomorrow's window ${countdown} (${localLabel}).`;
+    } else {
+      el.dripStatusLabel.textContent = "Daily Cap: Waiting for Tomorrow";
+      el.queueNextSchedule.textContent = ` · Daily cap reached (${pubToday}/${capDenominator}) — waiting for tomorrow's first optimal window.`;
+    }
+    return;
+  }
+
   if (pState.next_scheduled_at) {
     const countdown = formatCountdown(pState.next_scheduled_at);
-    const localTime = new Date(pState.next_scheduled_at).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const localLabel = formatScheduledTimeLabel(pState.next_scheduled_at);
     el.dripStatusBadge.className = "pill pill-ok";
-    el.dripStatusLabel.textContent = `Next Publish: ${countdown} (${localTime})`;
-    el.queueNextSchedule.textContent = ` · Next scheduled publish: ${countdown} (${localTime})`;
+    el.dripStatusLabel.textContent = `Next Publish: ${countdown} (${localLabel})`;
+    el.queueNextSchedule.textContent = ` · Next scheduled publish: ${countdown} (${localLabel})`;
   } else {
     el.dripStatusBadge.className = "pill pill-muted";
-    const minM = state.config ? state.config.publish_min_delay_minutes : 30;
-    const maxM = state.config ? state.config.publish_max_delay_minutes : 120;
+    const minM = state.config ? state.config.publish_min_delay_minutes : 90;
+    const maxM = state.config ? state.config.publish_max_delay_minutes : 140;
     el.dripStatusLabel.textContent = `Scheduler: Ready (${minM}–${maxM}m drip)`;
     el.queueNextSchedule.textContent = "";
   }
@@ -251,6 +310,11 @@ async function loadStatus() {
     updateDryRunIndicators(Boolean(config.dry_run));
     el.dryRunToggle.checked = Boolean(config.dry_run);
     el.preferQsvToggle.checked = Boolean(config.prefer_qsv);
+    if (el.queueDripRange) {
+      const minM = Number.isFinite(config.publish_min_delay_minutes) ? config.publish_min_delay_minutes : 90;
+      const maxM = Number.isFinite(config.publish_max_delay_minutes) ? config.publish_max_delay_minutes : 140;
+      el.queueDripRange.textContent = `${minM}–${maxM} min gaps`;
+    }
     renderPublisherState();
 
     const missingKeys = [];
@@ -808,6 +872,98 @@ function renderAnalyticsTable() {
     .join("");
 }
 
+function renderBestTimes(data) {
+  if (!data || !el.bestTimesChart) return;
+  state.bestTimesData = data;
+  const isActive = data.mode === "active";
+
+  if (el.bestTimesModeBadge) {
+    el.bestTimesModeBadge.textContent = isActive ? "Active" : "Learning";
+    el.bestTimesModeBadge.className = `status-pill ${isActive ? "status-published" : "status-queued"}`;
+  }
+  if (el.bestTimesSamplesBadge) {
+    el.bestTimesSamplesBadge.textContent = `${data.sample_count || 0} / ${data.min_samples ?? 12} samples`;
+  }
+  if (el.bestTimesModeNote) {
+    if (!data.smart_scheduler_enabled) {
+      el.bestTimesModeNote.textContent = " · Smart scheduler nudging paused by config";
+    } else if (isActive) {
+      el.bestTimesModeNote.textContent = " · Data-driven cross-platform peaks active";
+    } else {
+      el.bestTimesModeNote.textContent = " · Using cold-start peak windows (11–15 & 18–23) while collecting samples";
+    }
+  }
+
+  const rows = Array.isArray(data.hourly_breakdown) ? data.hourly_breakdown : [];
+  const byHour = new Map(rows.map((r) => [Number(r.hour), r]));
+  const topHours = Array.isArray(data.top_hours) ? data.top_hours : [];
+
+  if (el.bestTimesSummary) {
+    const chips = topHours
+      .map((h) => {
+        const entry = byHour.get(Number(h));
+        const hourLabel = `${String(h).padStart(2, "0")}:00`;
+        const metricLabel =
+          entry && entry.posts_count > 0
+            ? `${Number(entry.normalized_score || 0).toFixed(2)}x (${formatCompactNumber(entry.avg_views)} avg)`
+            : "Peak Window";
+        return `<span class="peak-chip"><strong>${escapeHtml(hourLabel)}</strong> <span>${escapeHtml(metricLabel)}</span></span>`;
+      })
+      .join("");
+    el.bestTimesSummary.innerHTML = `<span class="peak-summary-label">${isActive ? "Top Peak Hours:" : "Target Windows:"}</span>${chips}`;
+  }
+
+  if (!rows.length) {
+    el.bestTimesChart.innerHTML = '<div class="empty-state">No hourly breakdown available yet.</div>';
+    return;
+  }
+
+  const maxScore = Math.max(0.01, ...rows.map((r) => Number(r.normalized_score || 0)));
+  const maxViews = Math.max(1, ...rows.map((r) => Number(r.avg_views || 0)));
+  const useScoreScale = rows.some((r) => Number(r.normalized_score || 0) > 0);
+
+  el.bestTimesChart.innerHTML = rows
+    .map((row) => {
+      const val = useScoreScale ? Number(row.normalized_score || 0) : Number(row.avg_views || 0);
+      const scaleMax = useScoreScale ? maxScore : maxViews;
+      const hasPosts = Number(row.posts_count || 0) > 0;
+      const pct = hasPosts ? Math.max(8, Math.round((val / scaleMax) * 100)) : row.is_optimal ? 12 : 4;
+      const platBits = Object.entries(row.platform_breakdown || {})
+        .map(([p, info]) => `${p.toUpperCase()}: ${formatCompactNumber(info.avg_views)} (${Number(info.normalized_score || 0).toFixed(2)}x)`)
+        .join(" | ");
+      const tip = `${row.label} — Score: ${Number(row.normalized_score || 0).toFixed(2)}x · Avg Views: ${formatCompactNumber(row.avg_views)} · Clips: ${row.posts_count}${platBits ? ` · ${platBits}` : ""}`;
+      const barClasses = ["bt-bar-fill"];
+      if (row.is_optimal) barClasses.push("is-optimal");
+      if (hasPosts) barClasses.push("has-data");
+      const scoreBadge = hasPosts ? `${Number(row.normalized_score || 0).toFixed(1)}x` : "";
+      const tickLabel = String(row.hour).padStart(2, "0");
+      return `
+        <div class="bt-bar-col" title="${escapeHtml(tip)}">
+          <div class="bt-bar-val">${escapeHtml(scoreBadge)}</div>
+          <div class="bt-bar-track">
+            <div class="${barClasses.join(" ")}" style="height:${pct}%"></div>
+          </div>
+          <div class="bt-hour-label${row.is_optimal ? " is-optimal" : ""}">${escapeHtml(tickLabel)}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function loadBestTimes(forceRefresh = false) {
+  const days = el.analyticsDaysSelect ? Number(el.analyticsDaysSelect.value) || 30 : 30;
+  try {
+    const data = await apiJson(
+      `/api/analytics/best-times?days=${encodeURIComponent(days)}&refresh=${forceRefresh ? "true" : "false"}`,
+    );
+    renderBestTimes(data);
+  } catch {
+    if (el.bestTimesChart) {
+      el.bestTimesChart.innerHTML = '<div class="empty-state">Unable to load optimal posting hours right now.</div>';
+    }
+  }
+}
+
 async function loadAnalytics(forceRefresh = false) {
   const days = el.analyticsDaysSelect ? Number(el.analyticsDaysSelect.value) || 30 : 30;
   el.refreshAnalyticsBtn.disabled = true;
@@ -816,9 +972,11 @@ async function loadAnalytics(forceRefresh = false) {
       `/api/analytics?days=${encodeURIComponent(days)}&refresh=${forceRefresh ? "true" : "false"}`,
     );
     renderAnalytics(data);
+    await loadBestTimes(false);
   } catch (err) {
     el.analyticsNotices.innerHTML = `<div class="error-banner">Failed to load analytics: ${escapeHtml(err.message)}</div>`;
     el.analyticsNotices.classList.remove("hidden");
+    await loadBestTimes(false);
   } finally {
     el.refreshAnalyticsBtn.disabled = false;
   }

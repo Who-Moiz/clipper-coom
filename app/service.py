@@ -7,7 +7,7 @@ import logging
 import shutil
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -37,6 +37,8 @@ from app.publisher import (
     SECONDARY_ZERNIO_PLATFORMS,
     MultiPlatformPublisher,
     PublishQueue,
+    compute_optimal_posting_hours,
+    compute_tomorrow_first_optimal_slot,
     process_queue_batch,
 )
 from app.render import (
@@ -223,6 +225,7 @@ class PipelineService:
         self._job_max_clips: dict[str, int | None] = {}
         self._worker_stop_event = threading.Event()
         self._source_wake_event = threading.Event()
+        self._scheduler_wake_event = threading.Event()
         self._source_worker_thread: threading.Thread | None = None
         self._scheduler_thread: threading.Thread | None = None
         self._jobs_dir = self.settings.DATA_DIR / "jobs"
@@ -456,10 +459,12 @@ class PipelineService:
 
             self._append_log(job_id, f"Selected {len(candidates)} viral candidate(s).")
 
-            # 4. Section Download, Framing Analysis, Captions, and 9:16 Render
+            # 4. Section Download, Framing Analysis, Captions, 9:16 Render & Immediate Enqueue
+            target_platforms = list(platforms) if platforms else list(DEFAULT_PUBLISH_PLATFORMS)
             self._append_log(job_id, "Downloading sections and rendering 9:16 clips...", stage="render")
             caption_words = transcript.words or words_from_segments(transcript.segments)
             rendered_clips: list[RenderResult] = []
+            publish_items: list[PublishItem] = []
             for cand in candidates:
                 raw_section_path = work_dir / f"{cand.clip_id}_raw.mp4"
                 self._append_log(
@@ -527,31 +532,40 @@ class PipelineService:
                     f"({render_res.duration:.2f}s) via {render_res.encoder_used} [{render_res.framing_mode}]",
                 )
 
-            # 5. Enqueue into Persistent SQLite Publish Queue
-            target_platforms = list(platforms) if platforms else list(DEFAULT_PUBLISH_PLATFORMS)
-            self._append_log(
-                job_id,
-                f"Enqueuing rendered clips into SQLite publish queue ({', '.join(target_platforms)})...",
-                stage="queue",
-            )
-            publish_items: list[PublishItem] = []
-            for cand, render_res in zip(candidates, rendered_clips, strict=False):
-                item = self.queue.enqueue(
-                    clip_id=cand.clip_id,
+                queued_item = self._enqueue_rendered_clip(
                     pipeline_job_id=job_id,
-                    video_path=render_res.output_path,
-                    caption=_build_clip_caption(cand),
-                    title=cand.title.strip(),
-                    description=_build_clip_description(cand),
-                    creator=cand.creator,
-                    game=cand.game,
-                    tags=cand.tags,
+                    candidate=cand,
+                    render_res=render_res,
                     platforms=target_platforms,
                     dry_run=job.dry_run,
                 )
-                publish_items.append(item)
+                publish_items.append(queued_item)
+                self._update_job(job_id, publish_jobs=list(publish_items))
+                self._append_log(
+                    job_id,
+                    f"Enqueued {cand.clip_id} immediately ({queued_item.job_id}, dry_run={job.dry_run}).",
+                )
+                if not job.dry_run and not job_settings.DRY_RUN:
+                    self.trigger_publish_scheduler()
 
-            self._update_job(job_id, publish_jobs=publish_items)
+            # 5. Finalize Publish Queue (idempotent dedupe safety pass across all clips)
+            self._append_log(
+                job_id,
+                f"Finalizing publish queue for {len(rendered_clips)} clip(s) ({', '.join(target_platforms)})...",
+                stage="queue",
+            )
+            finalized_items: list[PublishItem] = []
+            for cand, render_res in zip(candidates, rendered_clips, strict=False):
+                item = self._enqueue_rendered_clip(
+                    pipeline_job_id=job_id,
+                    candidate=cand,
+                    render_res=render_res,
+                    platforms=target_platforms,
+                    dry_run=job.dry_run,
+                )
+                finalized_items.append(item)
+
+            self._update_job(job_id, publish_jobs=finalized_items)
             self._append_log(
                 job_id,
                 f"Pipeline completed: {len(rendered_clips)} clip(s) rendered and queued "
@@ -559,6 +573,9 @@ class PipelineService:
                 stage="queue",
                 status="completed",
             )
+            if finalized_items:
+                latest_item = self.queue.get(finalized_items[-1].job_id) or finalized_items[-1]
+                self._maybe_cleanup_pipeline_source(latest_item, job_settings)
         except Exception as exc:
             logger.exception("Pipeline job %s failed", job_id)
             self._update_job(job_id, status="failed", error=str(exc))
@@ -643,15 +660,42 @@ class PipelineService:
         """List published clips (optionally including dry_run history)."""
         return self.queue.list_published_items(include_dry_run=include_dry_run, limit=limit)
 
-    def get_publisher_state(self) -> PublisherState:
-        """Return persistent quota-pause and drip-schedule status."""
-        return self.queue.get_publisher_state()
+    def get_publisher_state(self, *, now: datetime | None = None, local_tz: tzinfo | None = None) -> PublisherState:
+        """Return persistent quota-pause, daily cap, and drip-schedule status."""
+        return self.queue.get_publisher_state(
+            max_per_day=self.settings.PUBLISH_MAX_PER_DAY,
+            now=now,
+            local_tz=local_tz,
+        )
 
     def resume_publishing(self) -> PublisherState:
         """Clear persistent quota pause state so publishing can continue."""
-        state = self.queue.resume_publishing()
+        state = self.queue.resume_publishing(max_per_day=self.settings.PUBLISH_MAX_PER_DAY)
         logger.info("Publishing resumed manually; quota pause cleared.")
         return state
+
+    def _enqueue_rendered_clip(
+        self,
+        *,
+        pipeline_job_id: str,
+        candidate: ClipCandidate,
+        render_res: RenderResult,
+        platforms: list[str],
+        dry_run: bool,
+    ) -> PublishItem:
+        return self.queue.enqueue(
+            clip_id=candidate.clip_id,
+            pipeline_job_id=pipeline_job_id,
+            video_path=render_res.output_path,
+            caption=_build_clip_caption(candidate),
+            title=candidate.title.strip(),
+            description=_build_clip_description(candidate),
+            creator=candidate.creator,
+            game=candidate.game,
+            tags=candidate.tags,
+            platforms=platforms,
+            dry_run=dry_run,
+        )
 
     def _find_job_id_for_clip(self, clip_id: str) -> str | None:
         for job in self.list_jobs():
@@ -670,7 +714,7 @@ class PipelineService:
             return False
 
         job = self.get_job(pipeline_job_id)
-        if job is None or job.source_cleaned_up:
+        if job is None or job.source_cleaned_up or job.status != "completed":
             return False
 
         total_count, unfinished_count = self.queue.count_unfinished_for_pipeline_job(pipeline_job_id)
@@ -753,6 +797,25 @@ class PipelineService:
         self._maybe_cleanup_pipeline_source(item, settings)
         return deleted_ok
 
+    def _get_cached_analytics_videos(self) -> list[dict[str, Any]]:
+        """Read cached Zernio video analytics from memory or SQLite snapshot without making HTTP requests."""
+        with self._analytics_lock:
+            if self._analytics_cache:
+                _, latest_payload = max(self._analytics_cache.values(), key=lambda entry: entry[0])
+                videos = latest_payload.get("videos")
+                if isinstance(videos, list):
+                    return videos
+        return self.queue.load_analytics_snapshot()
+
+    def _resolve_scheduler_optimal_hours(self, *, local_tz: tzinfo | None = None) -> list[int]:
+        analysis = compute_optimal_posting_hours(
+            self._get_cached_analytics_videos(),
+            min_samples=self.settings.SMART_SCHEDULER_MIN_SAMPLES,
+            smart_scheduler_enabled=self.settings.SMART_SCHEDULER_ENABLED,
+            local_tz=local_tz,
+        )
+        return list(analysis["top_hours"])
+
     def process_queue(
         self,
         max_items: int = 1,
@@ -760,10 +823,13 @@ class PipelineService:
         *,
         now: datetime | None = None,
         delay_fn: Any = None,
+        jitter_fn: Any = None,
+        local_tz: tzinfo | None = None,
     ) -> tuple[list[PublishItem], bool]:
         """Process strictly ONE due publish item per cycle via dual-account Zernio publisher."""
         effective_dry_run = self.settings.DRY_RUN if dry_run is None else dry_run
         effective_settings = self.settings.model_copy(update={"DRY_RUN": effective_dry_run})
+        optimal_hours = self._resolve_scheduler_optimal_hours(local_tz=local_tz)
         with self._publish_lock:
             with MultiPlatformPublisher(settings=effective_settings) as publisher:
                 processed = process_queue_batch(
@@ -772,8 +838,13 @@ class PipelineService:
                     max_items=min(1, max(0, max_items)) if max_items > 0 else 0,
                     min_delay_minutes=effective_settings.PUBLISH_MIN_DELAY_MINUTES,
                     max_delay_minutes=effective_settings.PUBLISH_MAX_DELAY_MINUTES,
+                    max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
+                    smart_scheduler_enabled=effective_settings.SMART_SCHEDULER_ENABLED,
+                    optimal_hours=optimal_hours,
                     now=now,
                     delay_fn=delay_fn,
+                    jitter_fn=jitter_fn,
+                    local_tz=local_tz,
                     on_item_processed=lambda item: self._cleanup_published_video(item, effective_settings),
                 )
         return processed, effective_dry_run
@@ -781,6 +852,45 @@ class PipelineService:
     def retry_queue_item(self, job_id: str) -> PublishItem | None:
         """Reset a publish queue item for immediate retry."""
         return self.queue.reset_for_retry(job_id)
+
+    def trigger_publish_scheduler(self, *, now: datetime | None = None, local_tz: tzinfo | None = None) -> bool:
+        """Wake drip publish scheduler immediately if live mode is active and not paused, capped, or cooling down."""
+        if self.settings.DRY_RUN:
+            return False
+        current_now = now if now is not None else datetime.now(timezone.utc)
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+
+        pub_state = self.get_publisher_state(now=current_now, local_tz=local_tz)
+        if pub_state.publish_paused:
+            return False
+        if pub_state.daily_cap_reached:
+            tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+            local_now = current_now.astimezone(tz)
+            tomorrow_start_utc = (
+                datetime(local_now.year, local_now.month, local_now.day, 0, 0, 0, tzinfo=tz) + timedelta(days=1)
+            ).astimezone(timezone.utc)
+            sched_dt = datetime.fromisoformat(pub_state.next_scheduled_at) if pub_state.next_scheduled_at else None
+            if sched_dt is not None and sched_dt.tzinfo is None:
+                sched_dt = sched_dt.replace(tzinfo=timezone.utc)
+            if sched_dt is None or sched_dt < tomorrow_start_utc:
+                optimal_hours = self._resolve_scheduler_optimal_hours(local_tz=tz)
+                tomorrow_slot = compute_tomorrow_first_optimal_slot(
+                    current_now,
+                    optimal_hours=optimal_hours,
+                    min_delay_seconds=self.settings.PUBLISH_MIN_DELAY_MINUTES * 60,
+                    local_tz=tz,
+                )
+                self.queue.schedule_daily_cap_wait(tomorrow_slot, now=current_now)
+            return False
+        if pub_state.next_scheduled_at:
+            sched_dt = datetime.fromisoformat(pub_state.next_scheduled_at)
+            if sched_dt.tzinfo is None:
+                sched_dt = sched_dt.replace(tzinfo=timezone.utc)
+            if sched_dt > current_now:
+                return False
+        self._scheduler_wake_event.set()
+        return True
 
     def scheduler_tick(self, now: datetime | None = None) -> list[PublishItem]:
         """Run a single non-paused drip-publish check and process one due item if ready."""
@@ -847,7 +957,12 @@ class PipelineService:
 
     def _scheduler_worker_loop(self, poll_interval_seconds: float) -> None:
         wait_seconds = max(0.05, float(poll_interval_seconds))
-        while not self._worker_stop_event.wait(timeout=wait_seconds):
+        while not self._worker_stop_event.is_set():
+            signaled = self._scheduler_wake_event.wait(timeout=wait_seconds)
+            if self._worker_stop_event.is_set():
+                break
+            if signaled:
+                self._scheduler_wake_event.clear()
             try:
                 self.scheduler_tick()
             except Exception:
@@ -879,6 +994,7 @@ class PipelineService:
         """Signal background worker threads to exit and wait briefly for clean teardown."""
         self._worker_stop_event.set()
         self._source_wake_event.set()
+        self._scheduler_wake_event.set()
         for attr in ("_source_worker_thread", "_scheduler_thread"):
             thread = getattr(self, attr)
             if thread is not None and thread.is_alive():
@@ -1189,5 +1305,27 @@ class PipelineService:
 
         with self._analytics_lock:
             self._analytics_cache[eff_days] = (time.monotonic(), dict(result))
+        if videos_out:
+            self.queue.save_analytics_snapshot(videos_out)
 
         return result
+
+    def get_best_posting_times(
+        self,
+        *,
+        days: int = 30,
+        refresh: bool = False,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> dict[str, Any]:
+        """Compute cross-platform normalized optimal posting hours from Zernio analytics."""
+        analytics = self.get_analytics(days=days, refresh=refresh, now=now)
+        videos = analytics.get("videos")
+        if not isinstance(videos, list):
+            videos = self._get_cached_analytics_videos()
+        return compute_optimal_posting_hours(
+            videos,
+            min_samples=self.settings.SMART_SCHEDULER_MIN_SAMPLES,
+            smart_scheduler_enabled=self.settings.SMART_SCHEDULER_ENABLED,
+            local_tz=local_tz,
+        )

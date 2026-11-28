@@ -165,7 +165,7 @@ class PipelineJobStatus(BaseModel):
 
 
 class PublisherState(BaseModel):
-    """Persistent drip-scheduler pause and schedule state."""
+    """Persistent drip-scheduler pause, daily cap, and schedule state."""
 
     publish_paused: bool = False
     pause_reason: str | None = None
@@ -173,6 +173,9 @@ class PublisherState(BaseModel):
     paused_at: str | None = None
     next_scheduled_at: str | None = None
     next_scheduled_clip_id: str | None = None
+    published_today: int = 0
+    publish_max_per_day: int = 14
+    daily_cap_reached: bool = False
     updated_at: str = ""
 
 

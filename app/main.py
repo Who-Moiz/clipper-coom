@@ -115,8 +115,10 @@ def create_app(
             "target_width": cfg.TARGET_WIDTH,
             "target_height": cfg.TARGET_HEIGHT,
             "delete_after_publish": cfg.DELETE_AFTER_PUBLISH,
+            "publish_max_per_day": cfg.PUBLISH_MAX_PER_DAY,
             "publish_min_delay_minutes": cfg.PUBLISH_MIN_DELAY_MINUTES,
             "publish_max_delay_minutes": cfg.PUBLISH_MAX_DELAY_MINUTES,
+            "smart_scheduler_enabled": cfg.SMART_SCHEDULER_ENABLED,
             "llm_primary_provider": cfg.LLM_PRIMARY_PROVIDER,
             "zernio_api_url": cfg.ZERNIO_API_URL,
             "has_groq_key": bool(cfg.GROQ_API_KEY.strip()),
@@ -231,6 +233,14 @@ def create_app(
         refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
         return _get_service(request).get_analytics(days=days, refresh=refresh)
+
+    @application.get("/api/analytics/best-times")
+    def get_analytics_best_times(
+        request: Request,
+        days: int = Query(default=30, ge=1, le=365),
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        return _get_service(request).get_best_posting_times(days=days, refresh=refresh)
 
     @application.get("/api/queue/state", response_model=PublisherState)
     def get_queue_state(request: Request) -> PublisherState:

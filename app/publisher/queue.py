@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
@@ -18,19 +18,28 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _format_dt(dt: datetime) -> str:
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return dt.isoformat()
-
-
-def _parse_dt(value: str) -> datetime:
-    dt = datetime.fromisoformat(value)
+def _to_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _format_dt(dt: datetime) -> str:
+    return _to_utc(dt).isoformat()
+
+
+def _parse_dt(value: str) -> datetime:
+    cleaned = value.strip()
+    if cleaned.endswith("Z"):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    return _to_utc(dt)
+
+
+def _resolve_local_tz(local_tz: tzinfo | None = None) -> tzinfo:
+    if local_tz is not None:
+        return local_tz
+    return datetime.now().astimezone().tzinfo or timezone.utc
 
 
 def _row_to_item(row: sqlite3.Row) -> PublishItem:
@@ -190,6 +199,10 @@ class PublishQueue:
                 "CREATE INDEX IF NOT EXISTS idx_publish_queue_status_attempt ON publish_queue(status, next_attempt_at);"
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_publish_queue_created_at ON publish_queue(created_at);")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_publish_queue_status_pub_at "
+                "ON publish_queue(status, dry_run, published_at);"
+            )
 
             now_iso = _format_dt(_utc_now())
             conn.execute(
@@ -201,10 +214,17 @@ class PublishQueue:
                     paused_platform TEXT,
                     paused_at TEXT,
                     next_scheduled_at TEXT,
+                    analytics_snapshot_json TEXT,
                     updated_at TEXT NOT NULL
                 );
                 """
             )
+            pub_state_cols = {
+                str(col_row["name"])
+                for col_row in conn.execute("PRAGMA table_info(publisher_state)").fetchall()
+            }
+            if "analytics_snapshot_json" not in pub_state_cols:
+                conn.execute("ALTER TABLE publisher_state ADD COLUMN analytics_snapshot_json TEXT;")
             conn.execute(
                 """
                 INSERT OR IGNORE INTO publisher_state (id, publish_paused, updated_at)
@@ -435,7 +455,81 @@ class PublishQueue:
                 return (0, 0)
             return int(row["total_count"] or 0), int(row["unfinished_count"] or 0)
 
-    def _build_publisher_state(self, conn: sqlite3.Connection) -> PublisherState:
+    def _count_published_today_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> int:
+        tz = _resolve_local_tz(local_tz)
+        current_now = _utc_now() if now is None else _to_utc(now)
+        target_date = current_now.astimezone(tz).date()
+        rows = conn.execute(
+            """
+            SELECT published_at FROM publish_queue
+            WHERE status = 'published' AND dry_run = 0 AND published_at IS NOT NULL
+            """
+        ).fetchall()
+        count = 0
+        for row in rows:
+            raw_pub = row["published_at"]
+            if not raw_pub:
+                continue
+            try:
+                pub_local = _parse_dt(str(raw_pub)).astimezone(tz)
+            except ValueError:
+                continue
+            if pub_local.date() == target_date:
+                count += 1
+        return count
+
+    def count_published_today(
+        self,
+        now: datetime | None = None,
+        *,
+        local_tz: tzinfo | None = None,
+    ) -> int:
+        """Count live clips successfully published today in local time."""
+        with self._connection() as conn:
+            return self._count_published_today_conn(conn, now=now, local_tz=local_tz)
+
+    def save_analytics_snapshot(self, videos: list[dict[str, Any]]) -> None:
+        """Persist the latest Zernio analytics video view snapshot for offline peak-hour learning."""
+        now_iso = _format_dt(_utc_now())
+        payload = json.dumps(list(videos))
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE publisher_state SET analytics_snapshot_json = ?, updated_at = ? WHERE id = 1",
+                    (payload, now_iso),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def load_analytics_snapshot(self) -> list[dict[str, Any]]:
+        """Load the persisted Zernio analytics snapshot if present."""
+        with self._connection() as conn:
+            row = conn.execute("SELECT analytics_snapshot_json FROM publisher_state WHERE id = 1").fetchone()
+            if row is None or not row["analytics_snapshot_json"]:
+                return []
+            try:
+                parsed = json.loads(row["analytics_snapshot_json"])
+            except ValueError:
+                return []
+            return parsed if isinstance(parsed, list) else []
+
+    def _build_publisher_state(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        max_per_day: int = 14,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> PublisherState:
         state_row = conn.execute("SELECT * FROM publisher_state WHERE id = 1").fetchone()
         next_row = conn.execute(
             """
@@ -451,14 +545,28 @@ class PublishQueue:
             "SELECT 1 FROM publish_queue WHERE status IN ('pending', 'retry', 'partial') LIMIT 1"
         ).fetchone()
 
+        published_today = self._count_published_today_conn(conn, now=now, local_tz=local_tz)
+        eff_max_per_day = max(0, int(max_per_day))
+        daily_cap_reached = eff_max_per_day > 0 and published_today >= eff_max_per_day
+
         state_sched = state_row["next_scheduled_at"] if state_row is not None else None
-        next_sched = str(next_row["sched"]) if next_row is not None and next_row["sched"] else (
-            str(state_sched) if state_sched and pending_exists is not None else None
-        )
+        if next_row is not None and next_row["sched"]:
+            next_sched = str(next_row["sched"])
+        elif state_sched and (pending_exists is not None or daily_cap_reached):
+            next_sched = str(state_sched)
+        else:
+            next_sched = None
+
         next_clip_id = str(next_row["clip_id"]) if next_row is not None and next_row["clip_id"] else None
 
         if state_row is None:
-            return PublisherState(next_scheduled_at=next_sched, next_scheduled_clip_id=next_clip_id)
+            return PublisherState(
+                next_scheduled_at=next_sched,
+                next_scheduled_clip_id=next_clip_id,
+                published_today=published_today,
+                publish_max_per_day=eff_max_per_day,
+                daily_cap_reached=daily_cap_reached,
+            )
 
         return PublisherState(
             publish_paused=bool(state_row["publish_paused"]),
@@ -467,13 +575,22 @@ class PublishQueue:
             paused_at=state_row["paused_at"],
             next_scheduled_at=next_sched,
             next_scheduled_clip_id=next_clip_id,
+            published_today=published_today,
+            publish_max_per_day=eff_max_per_day,
+            daily_cap_reached=daily_cap_reached,
             updated_at=state_row["updated_at"],
         )
 
-    def get_publisher_state(self) -> PublisherState:
-        """Return persistent drip scheduler pause and next scheduled publish timestamps."""
+    def get_publisher_state(
+        self,
+        *,
+        max_per_day: int = 14,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> PublisherState:
+        """Return persistent drip scheduler pause, daily cap, and next scheduled publish timestamps."""
         with self._connection() as conn:
-            return self._build_publisher_state(conn)
+            return self._build_publisher_state(conn, max_per_day=max_per_day, now=now, local_tz=local_tz)
 
     def pause_publishing(
         self,
@@ -481,11 +598,12 @@ class PublishQueue:
         platform: str | None,
         reason: str,
         now: datetime | None = None,
+        max_per_day: int = 14,
+        local_tz: tzinfo | None = None,
     ) -> PublisherState:
         """Persist publish_paused=True in SQLite so quota halts survive restarts."""
         current_now = now if now is not None else _utc_now()
-        if current_now.tzinfo is None:
-            current_now = current_now.replace(tzinfo=timezone.utc)
+        current_now = _to_utc(current_now)
         now_iso = _format_dt(current_now)
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -502,18 +620,25 @@ class PublishQueue:
                     """,
                     (str(reason), platform, now_iso, now_iso),
                 )
-                state = self._build_publisher_state(conn)
+                state = self._build_publisher_state(
+                    conn, max_per_day=max_per_day, now=current_now, local_tz=local_tz
+                )
                 conn.execute("COMMIT")
                 return state
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
 
-    def resume_publishing(self, *, now: datetime | None = None) -> PublisherState:
+    def resume_publishing(
+        self,
+        *,
+        now: datetime | None = None,
+        max_per_day: int = 14,
+        local_tz: tzinfo | None = None,
+    ) -> PublisherState:
         """Clear persistent quota pause state so publishing can resume immediately."""
         current_now = now if now is not None else _utc_now()
-        if current_now.tzinfo is None:
-            current_now = current_now.replace(tzinfo=timezone.utc)
+        current_now = _to_utc(current_now)
         now_iso = _format_dt(current_now)
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -543,7 +668,9 @@ class PublishQueue:
                     (now_iso, now_iso, now_iso),
                 )
                 conn.execute("COMMIT")
-                return self._build_publisher_state(conn)
+                return self._build_publisher_state(
+                    conn, max_per_day=max_per_day, now=current_now, local_tz=local_tz
+                )
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -591,9 +718,9 @@ class PublishQueue:
                     raw_attempt = row["next_attempt_at"] if "next_attempt_at" in keys else None
                     due_str = raw_attempt if raw_attempt is not None else row["next_retry_at"]
                     if due_str is not None and _parse_dt(due_str) > current_now:
-                        continue
+                        break
                     if row["status"] == "pending" and drip_gate is not None and drip_gate > current_now:
-                        continue
+                        break
 
                     cursor = conn.execute(
                         """
@@ -623,46 +750,70 @@ class PublishQueue:
                 conn.execute("ROLLBACK")
                 raise
 
-    def schedule_next_pending(
+    def schedule_next_at(
         self,
-        delay_seconds: int,
+        target_at: datetime,
         now: datetime | None = None,
+        *,
+        preserve_when_empty: bool = False,
+        include_retries: bool = False,
     ) -> PublishItem | None:
-        """Set next_attempt_at on the next pending item for randomized drip cadence."""
+        """Set next_attempt_at on the next queued item and update persistent next_scheduled_at."""
         current_now = now if now is not None else _utc_now()
-        if current_now.tzinfo is None:
-            current_now = current_now.replace(tzinfo=timezone.utc)
+        current_now = _to_utc(current_now)
         now_iso = _format_dt(current_now)
-        clamped_delay = max(0, int(delay_seconds))
-        target_iso = _format_dt(current_now + timedelta(seconds=clamped_delay))
+        target_iso = _format_dt(target_at)
 
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                next_row = conn.execute(
-                    """
-                    SELECT * FROM publish_queue
-                    WHERE status = 'pending'
-                    ORDER BY created_at ASC, rowid ASC
-                    LIMIT 1
-                    """
-                ).fetchone()
+                if include_retries:
+                    next_row = conn.execute(
+                        """
+                        SELECT * FROM publish_queue
+                        WHERE status IN ('pending', 'retry')
+                           OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
+                        ORDER BY created_at ASC, rowid ASC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                else:
+                    next_row = conn.execute(
+                        """
+                        SELECT * FROM publish_queue
+                        WHERE status = 'pending'
+                        ORDER BY created_at ASC, rowid ASC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+
                 if next_row is None:
+                    sched_val = target_iso if preserve_when_empty else None
                     conn.execute(
-                        "UPDATE publisher_state SET next_scheduled_at = NULL, updated_at = ? WHERE id = 1",
-                        (now_iso,),
+                        "UPDATE publisher_state SET next_scheduled_at = ?, updated_at = ? WHERE id = 1",
+                        (sched_val, now_iso),
                     )
                     conn.execute("COMMIT")
                     return None
 
-                conn.execute(
-                    """
-                    UPDATE publish_queue
-                    SET next_attempt_at = ?, updated_at = ?
-                    WHERE job_id = ?
-                    """,
-                    (target_iso, now_iso, next_row["job_id"]),
-                )
+                if next_row["status"] == "retry" or next_row["status"] == "partial":
+                    conn.execute(
+                        """
+                        UPDATE publish_queue
+                        SET next_attempt_at = ?, next_retry_at = ?, updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (target_iso, target_iso, now_iso, next_row["job_id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE publish_queue
+                        SET next_attempt_at = ?, updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (target_iso, now_iso, next_row["job_id"]),
+                    )
                 conn.execute(
                     "UPDATE publisher_state SET next_scheduled_at = ?, updated_at = ? WHERE id = 1",
                     (target_iso, now_iso),
@@ -676,6 +827,30 @@ class PublishQueue:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    def schedule_next_pending(
+        self,
+        delay_seconds: int,
+        now: datetime | None = None,
+    ) -> PublishItem | None:
+        """Set next_attempt_at on the next pending item for randomized drip cadence."""
+        current_now = now if now is not None else _utc_now()
+        current_now = _to_utc(current_now)
+        clamped_delay = max(0, int(delay_seconds))
+        return self.schedule_next_at(current_now + timedelta(seconds=clamped_delay), now=current_now)
+
+    def schedule_daily_cap_wait(
+        self,
+        target_at: datetime,
+        now: datetime | None = None,
+    ) -> PublishItem | None:
+        """Schedule the next wait slot for tomorrow's first optimal hour when daily cap is reached."""
+        return self.schedule_next_at(
+            target_at,
+            now=now,
+            preserve_when_empty=True,
+            include_retries=True,
+        )
 
     def mark_succeeded(
         self,

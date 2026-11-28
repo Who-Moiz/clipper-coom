@@ -14,12 +14,15 @@ import pytest
 from app.config import Settings
 from app.models import PipelineJobStatus, RenderResult
 from app.publisher import (
+    DEFAULT_OPTIMAL_HOURS,
     DEFAULT_PUBLISH_PLATFORMS,
     MultiPlatformPublisher,
     PublishQueue,
     ZernioClient,
     ZernioPublishError,
     build_post_caption,
+    compute_optimal_posting_hours,
+    find_next_optimal_slot,
     process_queue_batch,
 )
 from app.service import PipelineService
@@ -526,6 +529,9 @@ def test_two_zernio_routing_for_all_four_platforms_and_side_by_side_cleanup(
         _env_file=None,
         DRY_RUN=False,
         DELETE_AFTER_PUBLISH=True,
+        PUBLISH_MIN_DELAY_MINUTES=90,
+        PUBLISH_MAX_DELAY_MINUTES=140,
+        SMART_SCHEDULER_ENABLED=False,
         ZERNIO_API_KEY="z_primary_key",
         ZERNIO_API_KEY_2="z_secondary_key",
         ZERNIO_API_URL="https://zernio.com/api/v1",
@@ -627,10 +633,10 @@ def test_two_zernio_routing_for_all_four_platforms_and_side_by_side_cleanup(
     seen_delays: list[int] = []
 
     def _fixed_drip_delay(lo: int, hi: int) -> int:
-        assert lo == 30 * 60
-        assert hi == 120 * 60
-        seen_delays.append(2700)
-        return 2700
+        assert lo == 90 * 60
+        assert hi == 140 * 60
+        seen_delays.append(6000)
+        return 6000
 
     with (
         httpx.Client(transport=httpx.MockTransport(_primary_handler)) as z1_http,
@@ -665,11 +671,11 @@ def test_two_zernio_routing_for_all_four_platforms_and_side_by_side_cleanup(
         assert processed_1[0].clip_id == "clip-dual-1"
         assert not video_1.exists(), "Clip 1 MP4 must be deleted immediately after full publish"
         assert video_2.is_file(), "Clip 2 must still be waiting for randomized drip schedule"
-        assert seen_delays == [2700]
+        assert seen_delays == [6000]
 
         clip2_row = service.queue.list_items(limit=10)[0]
         assert clip2_row.clip_id == "clip-dual-2"
-        assert clip2_row.next_attempt_at == (t0 + timedelta(seconds=2700)).isoformat()
+        assert clip2_row.next_attempt_at == (t0 + timedelta(seconds=6000)).isoformat()
 
         # Premature cycle before drip timer elapses processes nothing.
         premature, _ = service.process_queue(dry_run=False, now=t0 + timedelta(minutes=20))
@@ -678,7 +684,7 @@ def test_two_zernio_routing_for_all_four_platforms_and_side_by_side_cleanup(
         # Cycle 2 once due: publishes Clip 2 and verifies Clip 1 was already deleted before Clip 2 uploaded.
         processed_2, _ = service.process_queue(
             dry_run=False,
-            now=t0 + timedelta(seconds=2700),
+            now=t0 + timedelta(seconds=6000),
             delay_fn=_fixed_drip_delay,
         )
 
@@ -716,6 +722,9 @@ def test_two_zernio_error_isolation_and_retry_skips_succeeded(
         _env_file=None,
         DRY_RUN=False,
         DELETE_AFTER_PUBLISH=True,
+        PUBLISH_MIN_DELAY_MINUTES=90,
+        PUBLISH_MAX_DELAY_MINUTES=140,
+        SMART_SCHEDULER_ENABLED=False,
         ZERNIO_API_KEY="z_primary_key",
         ZERNIO_API_KEY_2="z_secondary_key",
         ZERNIO_API_URL="https://zernio.com/api/v1",
@@ -1050,6 +1059,7 @@ def test_randomized_drip_delay_bounds_and_scheduler_tick(
         DELETE_AFTER_PUBLISH=True,
         PUBLISH_MIN_DELAY_MINUTES=30,
         PUBLISH_MAX_DELAY_MINUTES=120,
+        SMART_SCHEDULER_ENABLED=False,
         ZERNIO_API_KEY="z1",
         ZERNIO_API_KEY_2="z2",
         DATA_DIR=tmp_path / "data",
@@ -1269,6 +1279,7 @@ def test_full_length_source_cleanup_only_after_all_job_clips_published(
         DELETE_AFTER_PUBLISH=True,
         PUBLISH_MIN_DELAY_MINUTES=0,
         PUBLISH_MAX_DELAY_MINUTES=0,
+        SMART_SCHEDULER_ENABLED=False,
         ZERNIO_API_KEY="z1",
         ZERNIO_API_KEY_2="z2",
         DATA_DIR=tmp_path / "data",
@@ -1438,3 +1449,492 @@ def test_zernio_client_analytics_402_429_202_and_success() -> None:
     no_key_client = ZernioClient(settings=Settings(_env_file=None, ZERNIO_API_KEY=""))
     missing = no_key_client.get_analytics()
     assert missing["analytics_unavailable"] is True
+
+
+def test_default_daily_cap_14_stops_publishing_keeps_pending_and_schedules_tomorrow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = Settings(_env_file=None)
+    assert defaults.PUBLISH_MAX_PER_DAY == 14
+    assert defaults.PUBLISH_MIN_DELAY_MINUTES == 90
+    assert defaults.PUBLISH_MAX_DELAY_MINUTES == 140
+    assert defaults.SMART_SCHEDULER_ENABLED is True
+    assert defaults.SMART_SCHEDULER_MIN_SAMPLES == 12
+
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=False,
+        ZERNIO_API_KEY="z1",
+        ZERNIO_API_KEY_2="z2",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+
+    # Yesterday's live publish + today's dry_run publish must NOT count toward today's cap.
+    yest_item = service.queue.enqueue(
+        clip_id="cap-yesterday",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "cap_yest.mp4")),
+        caption="Yesterday",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+    service.queue.mark_succeeded(
+        yest_item.job_id,
+        external_post_id="yest",
+        dry_run=False,
+        now=datetime(2026, 3, 9, 23, 30, 0, tzinfo=timezone.utc),
+    )
+
+    dry_today = service.queue.enqueue(
+        clip_id="cap-dry-today",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "cap_dry.mp4")),
+        caption="Dry today",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=True,
+    )
+    service.queue.mark_succeeded(
+        dry_today.job_id,
+        external_post_id="dry",
+        dry_run=True,
+        now=datetime(2026, 3, 10, 1, 0, 0, tzinfo=timezone.utc),
+    )
+
+    # Pre-seed 13 live clips published earlier on 2026-03-10 (UTC).
+    for idx in range(1, 14):
+        v_path = _create_dummy_video(settings.OUTPUT_DIR / f"cap_{idx:02d}.mp4")
+        seeded = service.queue.enqueue(
+            clip_id=f"cap-clip-{idx:02d}",
+            video_path=str(v_path),
+            caption=f"Cap clip {idx}",
+            platforms=DEFAULT_PUBLISH_PLATFORMS,
+            dry_run=False,
+        )
+        service.queue.mark_succeeded(
+            seeded.job_id,
+            external_post_id=f"ext_{idx}",
+            dry_run=False,
+            now=datetime(2026, 3, 10, 0, 15, 0, tzinfo=timezone.utc) + timedelta(minutes=idx * 30),
+        )
+
+    v14 = _create_dummy_video(settings.OUTPUT_DIR / "cap_14.mp4")
+    v15 = _create_dummy_video(settings.OUTPUT_DIR / "cap_15.mp4")
+    v16 = _create_dummy_video(settings.OUTPUT_DIR / "cap_16.mp4")
+    i14 = service.queue.enqueue(clip_id="cap-clip-14", video_path=str(v14), caption="14", dry_run=False)
+    i15 = service.queue.enqueue(clip_id="cap-clip-15", video_path=str(v15), caption="15", dry_run=False)
+    i16 = service.queue.enqueue(clip_id="cap-clip-16", video_path=str(v16), caption="16", dry_run=False)
+
+    publish_calls: list[str] = []
+
+    class _FakePub:
+        def __init__(self, *a, **kw) -> None:
+            self.settings = kw.get("settings", settings)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            return None
+
+        def publish(self, item):
+            publish_calls.append(item.clip_id)
+            return {
+                "dry_run": False,
+                "external_post_id": f"ext_{item.clip_id}",
+                "platforms": DEFAULT_PUBLISH_PLATFORMS,
+                "succeeded_platforms": DEFAULT_PUBLISH_PLATFORMS,
+                "failed_platforms": [],
+                "partial": False,
+                "all_failed": False,
+                "platform_results": {
+                    p: {"provider": "zernio", "status": "published"}
+                    for p in DEFAULT_PUBLISH_PLATFORMS
+                },
+            }
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _FakePub)
+
+    t14 = datetime(2026, 3, 10, 14, 0, 0, tzinfo=timezone.utc)
+    done_14, _ = service.process_queue(
+        dry_run=False,
+        now=t14,
+        jitter_fn=lambda lo, hi: 12,
+        local_tz=timezone.utc,
+    )
+    assert len(done_14) == 1
+    assert done_14[0].job_id == i14.job_id
+    assert publish_calls == ["cap-clip-14"]
+
+    cap_state = service.get_publisher_state(now=t14, local_tz=timezone.utc)
+    assert cap_state.published_today == 14
+    assert cap_state.publish_max_per_day == 14
+    assert cap_state.daily_cap_reached is True
+    # Tomorrow's first optimal hour in learning mode is 11:00 + 12m jitter = 2026-03-11 11:12 UTC.
+    expected_tomorrow = datetime(2026, 3, 11, 11, 12, 0, tzinfo=timezone.utc)
+    assert cap_state.next_scheduled_at == expected_tomorrow.isoformat()
+
+    # Subsequent attempts today do NOT publish; Clips 15 & 16 remain pending.
+    blocked, _ = service.process_queue(
+        dry_run=False,
+        now=t14 + timedelta(hours=3),
+        jitter_fn=lambda lo, hi: 12,
+        local_tz=timezone.utc,
+    )
+    assert blocked == []
+    assert publish_calls == ["cap-clip-14"]
+    assert service.queue.get(i15.job_id).status == "pending"  # type: ignore[union-attr]
+    assert service.queue.get(i16.job_id).status == "pending"  # type: ignore[union-attr]
+
+    # Rendering / enqueuing new clips continues uninterrupted while cap is reached.
+    v17 = _create_dummy_video(settings.OUTPUT_DIR / "cap_17.mp4")
+    i17 = service.queue.enqueue(clip_id="cap-clip-17", video_path=str(v17), caption="17", dry_run=False)
+    assert i17.status == "pending"
+
+    # Next day once tomorrow's optimal window arrives, publishing resumes with Clip 15.
+    next_day_res, _ = service.process_queue(
+        dry_run=False,
+        now=expected_tomorrow,
+        delay_fn=lambda lo, hi: lo,
+        jitter_fn=lambda lo, hi: 5,
+        local_tz=timezone.utc,
+    )
+    assert len(next_day_res) == 1
+    assert next_day_res[0].job_id == i15.job_id
+    assert publish_calls == ["cap-clip-14", "cap-clip-15"]
+
+
+def test_raised_daily_cap_preserves_strict_one_by_one_and_quota_pause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=False,
+        PUBLISH_MAX_PER_DAY=20,
+        PUBLISH_MIN_DELAY_MINUTES=10,
+        PUBLISH_MAX_DELAY_MINUTES=20,
+        SMART_SCHEDULER_ENABLED=False,
+        ZERNIO_API_KEY="z1",
+        ZERNIO_API_KEY_2="z2",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    base_day = datetime(2026, 3, 12, 8, 0, 0, tzinfo=timezone.utc)
+
+    # Seed 14 live clips already published today (below raised cap 20).
+    for idx in range(1, 15):
+        seeded = service.queue.enqueue(
+            clip_id=f"raised-{idx:02d}",
+            video_path=str(_create_dummy_video(settings.OUTPUT_DIR / f"r_{idx:02d}.mp4")),
+            caption=f"Clip {idx}",
+            platforms=DEFAULT_PUBLISH_PLATFORMS,
+            dry_run=False,
+        )
+        service.queue.mark_succeeded(
+            seeded.job_id,
+            external_post_id=f"r_ext_{idx}",
+            dry_run=False,
+            now=base_day + timedelta(minutes=idx * 5),
+        )
+
+    i15 = service.queue.enqueue(
+        clip_id="raised-15",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "r_15.mp4")),
+        caption="Clip 15",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+    i16 = service.queue.enqueue(
+        clip_id="raised-16",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "r_16.mp4")),
+        caption="Clip 16",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+    i17 = service.queue.enqueue(
+        clip_id="raised-17",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "r_17.mp4")),
+        caption="Clip 17",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+
+    scenario = {"mode": "ok", "in_flight": 0, "max_concurrent": 0, "calls": []}
+
+    class _SeqPub:
+        def __init__(self, *a, **kw) -> None:
+            self.settings = kw.get("settings", settings)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            return None
+
+        def publish(self, item):
+            scenario["in_flight"] += 1
+            scenario["max_concurrent"] = max(scenario["max_concurrent"], scenario["in_flight"])
+            try:
+                scenario["calls"].append(item.clip_id)
+                if item.clip_id == "raised-16" and scenario["mode"] == "retry_16":
+                    return {
+                        "dry_run": False,
+                        "external_post_id": None,
+                        "platforms": DEFAULT_PUBLISH_PLATFORMS,
+                        "succeeded_platforms": ["youtube", "facebook"],
+                        "failed_platforms": ["tiktok", "instagram"],
+                        "partial": True,
+                        "all_failed": False,
+                        "retryable": True,
+                        "error_summary": "tiktok: HTTP 503 temporary busy",
+                        "platform_results": {
+                            "youtube": {"provider": "zernio_2", "status": "published", "post_id": "yt16"},
+                            "facebook": {"provider": "zernio_2", "status": "published", "post_id": "fb16"},
+                            "tiktok": {"provider": "zernio", "status": "failed", "error": "503", "retryable": True},
+                            "instagram": {
+                                "provider": "zernio",
+                                "status": "failed",
+                                "error": "503",
+                                "retryable": True,
+                            },
+                        },
+                    }
+                if item.clip_id == "raised-17" and scenario["mode"] == "quota_17":
+                    return {
+                        "dry_run": False,
+                        "external_post_id": None,
+                        "platforms": DEFAULT_PUBLISH_PLATFORMS,
+                        "succeeded_platforms": ["facebook"],
+                        "failed_platforms": ["youtube"],
+                        "partial": True,
+                        "all_failed": False,
+                        "retryable": True,
+                        "quota_hit": True,
+                        "paused_platform": "youtube",
+                        "quota_reason": "uploadLimitExceeded: Daily API limit reached",
+                        "platform_results": {
+                            "facebook": {"provider": "zernio_2", "status": "published", "post_id": "fb17"},
+                            "youtube": {
+                                "provider": "zernio_2",
+                                "status": "failed",
+                                "error": "uploadLimitExceeded: Daily API limit reached",
+                                "quota_error": True,
+                            },
+                        },
+                    }
+                return {
+                    "dry_run": False,
+                    "external_post_id": f"ext_{item.clip_id}",
+                    "platforms": DEFAULT_PUBLISH_PLATFORMS,
+                    "succeeded_platforms": DEFAULT_PUBLISH_PLATFORMS,
+                    "failed_platforms": [],
+                    "partial": False,
+                    "all_failed": False,
+                    "platform_results": {
+                        p: {"provider": "zernio", "status": "published", "post_id": f"{p}_{item.clip_id}"}
+                        for p in DEFAULT_PUBLISH_PLATFORMS
+                    },
+                }
+            finally:
+                scenario["in_flight"] -= 1
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _SeqPub)
+
+    t1 = datetime(2026, 3, 12, 12, 0, 0, tzinfo=timezone.utc)
+    # Even with max_items=10 and cap=20, strictly ONE clip (raised-15) publishes across all 4 platforms.
+    res1, _ = service.process_queue(
+        max_items=10,
+        dry_run=False,
+        now=t1,
+        delay_fn=lambda lo, hi: lo,
+        local_tz=timezone.utc,
+    )
+    assert len(res1) == 1
+    assert res1[0].job_id == i15.job_id
+    assert scenario["max_concurrent"] == 1
+    assert set(res1[0].platform_results.keys()) == set(DEFAULT_PUBLISH_PLATFORMS)
+    assert service.queue.get(i16.job_id).status == "pending"  # type: ignore[union-attr]
+
+    # When raised-16 becomes partial/retryable, raised-17 MUST NOT overtake raised-16 before backoff finishes.
+    scenario["mode"] = "retry_16"
+    t2 = t1 + timedelta(minutes=10)
+    res2, _ = service.process_queue(max_items=10, dry_run=False, now=t2, local_tz=timezone.utc)
+    assert len(res2) == 1 and res2[0].status == "partial"
+    blocked_mid_retry, _ = service.process_queue(
+        max_items=10,
+        dry_run=False,
+        now=t2 + timedelta(seconds=2),
+        local_tz=timezone.utc,
+    )
+    assert blocked_mid_retry == []
+    assert service.queue.get(i17.job_id).status == "pending"  # type: ignore[union-attr]
+
+    # Once raised-16 recovers cleanly, raised-17 moves next and triggers quota-pause cleanly on 429/limit.
+    scenario["mode"] = "ok"
+    res3, _ = service.process_queue(
+        max_items=10,
+        dry_run=False,
+        now=t2 + timedelta(seconds=10),
+        delay_fn=lambda lo, hi: lo,
+        local_tz=timezone.utc,
+    )
+    assert len(res3) == 1 and res3[0].job_id == i16.job_id and res3[0].status == "published"
+
+    scenario["mode"] = "quota_17"
+    t4 = t2 + timedelta(minutes=11)
+    res4, _ = service.process_queue(max_items=10, dry_run=False, now=t4, local_tz=timezone.utc)
+    assert len(res4) == 1
+    p_state = service.get_publisher_state(now=t4, local_tz=timezone.utc)
+    assert p_state.publish_paused is True
+    assert p_state.paused_platform == "youtube"
+    assert p_state.published_today == 16
+    assert p_state.publish_max_per_day == 20
+    assert p_state.daily_cap_reached is False
+
+
+def test_cross_platform_peak_hour_optimizer_and_smart_nudging(tmp_path: Path) -> None:
+    # 1. Cold-start fallback below min_samples
+    cold = compute_optimal_posting_hours(
+        [
+            {
+                "published_at": "2026-03-01T14:00:00Z",
+                "platforms": {"tiktok": {"views": 5000}},
+            }
+        ],
+        min_samples=12,
+        local_tz=timezone.utc,
+    )
+    assert cold["mode"] == "learning"
+    assert cold["sample_count"] == 1
+    assert cold["top_hours"] == list(DEFAULT_OPTIMAL_HOURS)
+    assert len(cold["hourly_breakdown"]) == 24
+
+    # 2. Active normalized averaging: TikTok high volume at hour 10 must NOT override YT/FB/IG surges at hour 20.
+    videos = []
+    # 4 clips at hour 10 (UTC), 4 clips at hour 20 (UTC), 4 clips at hour 15 (UTC) = 12 samples total.
+    for _ in range(4):
+        videos.append(
+            {
+                "published_at": "2026-03-02T10:15:00Z",
+                "platforms": {
+                    "tiktok": {"views": 110000},
+                    "youtube": {"views": 200},
+                    "instagram": {"views": 300},
+                    "facebook": {"views": 100},
+                },
+            }
+        )
+        videos.append(
+            {
+                "published_at": "2026-03-02T15:10:00Z",
+                "platforms": {
+                    "tiktok": {"views": 85000},
+                    "youtube": {"views": 800},
+                    "instagram": {"views": 900},
+                    "facebook": {"views": 400},
+                },
+            }
+        )
+        videos.append(
+            {
+                "published_at": "2026-03-02T20:20:00Z",
+                "platforms": {
+                    "tiktok": {"views": 95000},
+                    "youtube": {"views": 2600},
+                    "instagram": {"views": 3300},
+                    "facebook": {"views": 1300},
+                },
+            }
+        )
+
+    active = compute_optimal_posting_hours(videos, min_samples=12, local_tz=timezone.utc)
+    assert active["mode"] == "active"
+    assert active["sample_count"] == 12
+    assert active["top_hours"][0] == 20
+    assert 10 not in active["top_hours"]
+
+    h20 = active["hourly_breakdown"][20]
+    h10 = active["hourly_breakdown"][10]
+    assert h20["posts_count"] == 4
+    assert h20["normalized_score"] > h10["normalized_score"]
+    assert set(h20["platform_breakdown"].keys()) == {"youtube", "facebook", "tiktok", "instagram"}
+
+    # 3. Smart slot nudging: respects min_delay & nudges off-peak candidate forward + 0..25m jitter.
+    now = datetime(2026, 3, 5, 16, 0, 0, tzinfo=timezone.utc)
+    min_allowed = now + timedelta(minutes=90)  # 17:30 UTC (outside [11..15, 18..23])
+    nudged = find_next_optimal_slot(
+        now + timedelta(minutes=100),  # 17:40 UTC -> off-peak!
+        optimal_hours=DEFAULT_OPTIMAL_HOURS,
+        min_allowed_utc=min_allowed,
+        local_tz=timezone.utc,
+        jitter_fn=lambda lo, hi: 17,
+    )
+    assert nudged == datetime(2026, 3, 5, 18, 17, 0, tzinfo=timezone.utc)
+    assert nudged >= min_allowed
+
+    # Inside an optimal hour stays unchanged
+    in_peak = now + timedelta(minutes=130)  # 18:10 UTC (hour 18 is optimal)
+    kept = find_next_optimal_slot(
+        in_peak,
+        optimal_hours=DEFAULT_OPTIMAL_HOURS,
+        min_allowed_utc=min_allowed,
+        local_tz=timezone.utc,
+        jitter_fn=lambda lo, hi: 17,
+    )
+    assert kept == in_peak
+
+    # End-to-end integration through process_queue_batch with smart_scheduler_enabled=True
+    queue = PublishQueue(tmp_path / "smart.db")
+    c1 = queue.enqueue(
+        clip_id="smart-1",
+        video_path=str(_create_dummy_video(tmp_path / "s1.mp4")),
+        caption="Smart 1",
+        platforms=["tiktok"],
+        dry_run=False,
+    )
+    c2 = queue.enqueue(
+        clip_id="smart-2",
+        video_path=str(_create_dummy_video(tmp_path / "s2.mp4")),
+        caption="Smart 2",
+        platforms=["tiktok"],
+        dry_run=False,
+    )
+
+    class _OkClient:
+        settings = Settings(
+            _env_file=None,
+            DRY_RUN=False,
+            PUBLISH_MIN_DELAY_MINUTES=90,
+            PUBLISH_MAX_DELAY_MINUTES=140,
+            SMART_SCHEDULER_ENABLED=True,
+        )
+
+        def publish(self, item):
+            return {
+                "dry_run": False,
+                "external_post_id": item.clip_id,
+                "platform_results": {"tiktok": {"provider": "zernio", "status": "published", "post_id": "t1"}},
+            }
+
+    res = process_queue_batch(
+        queue,
+        _OkClient(),
+        optimal_hours=active["top_hours"],
+        now=datetime(2026, 3, 5, 16, 30, 0, tzinfo=timezone.utc),
+        delay_fn=lambda lo, hi: 90 * 60,  # candidate = 18:00 UTC (off-peak vs active [20])
+        jitter_fn=lambda lo, hi: 9,
+        local_tz=timezone.utc,
+    )
+    assert len(res) == 1 and res[0].job_id == c1.job_id
+    next_c2 = queue.get(c2.job_id)
+    # active["top_hours"] == [20], so 18:00 UTC nudges forward to 20:09 UTC.
+    assert next_c2 is not None
+    assert next_c2.next_attempt_at == datetime(2026, 3, 5, 20, 9, 0, tzinfo=timezone.utc).isoformat()

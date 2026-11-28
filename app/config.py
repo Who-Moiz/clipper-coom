@@ -22,8 +22,11 @@ class Settings(BaseSettings):
     DRY_RUN: bool = True
     PREFER_QSV: bool = True
     DELETE_AFTER_PUBLISH: bool = True
-    PUBLISH_MIN_DELAY_MINUTES: int = 30
-    PUBLISH_MAX_DELAY_MINUTES: int = 120
+    PUBLISH_MAX_PER_DAY: int = Field(default=14, ge=0)
+    PUBLISH_MIN_DELAY_MINUTES: int = Field(default=90, ge=0)
+    PUBLISH_MAX_DELAY_MINUTES: int = Field(default=140, ge=0)
+    SMART_SCHEDULER_ENABLED: bool = True
+    SMART_SCHEDULER_MIN_SAMPLES: int = Field(default=12, ge=0)
 
     LLM_PRIMARY_PROVIDER: Literal["groq", "gemini"] = "groq"
 
@@ -34,9 +37,9 @@ class Settings(BaseSettings):
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     GROQ_MAX_FILE_BYTES: int = 20 * 1024 * 1024
     GROQ_CHUNK_SECONDS: float = 600.0
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
     GROQ_FALLBACK_MODELS: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.1-8b-instant"]
+        default_factory=lambda: ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
     )
     YOUTUBE_SUBTITLE_LANGS: str = "en,-live_chat"
 

@@ -18,7 +18,7 @@
 - **Two-Pass Hybrid Transcription (`6–24h` VODs):** Fetches YouTube subtitles first (`yt-dlp` JSON3/VTT with `youtube-transcript-api` backup) to skip full-VOD audio extraction, then runs per-clip Groq Whisper word-level alignment strictly on winning 35–120s segments.
 - **Resilient Viral Moment AI Detection:** Analyzes overlapping transcript windows via Google Gemini with 4-step exponential backoff + jitter (`2s, 5s, 12s, 25s`), inter-window pacing (`1.5s`), multi-model fallback (`gemini-2.5-flash-lite`, `gemini-2.0-flash`), and automatic Groq LLM rescue (`llama-3.3-70b-versatile`) when Gemini is overloaded so no stream window is dropped.
 - **Facecam + Gameplay 9:16 Split-Screen Rendering:** Detects face/webcam regions via MediaPipe / OpenCV, burns stylized word-by-word ASS captions, and renders hardware-accelerated H.264/AAC MP4s using Intel Quick Sync (`h264_qsv` with automatic `libx264` fallback).
-- **Dual-Zernio 4-Platform Drip Publishing:** Routes **YouTube** & **Facebook** through `ZERNIO_API_KEY_2` and **TikTok** & **Instagram** through `ZERNIO_API_KEY`, publishing strictly **1 clip per cycle** across randomized **30–120 minute** gaps.
+- **Dual-Zernio 4-Platform Drip Publishing:** Routes **YouTube** & **Facebook** through `ZERNIO_API_KEY_2` and **TikTok** & **Instagram** through `ZERNIO_API_KEY`, publishing strictly **1 clip per cycle** across randomized **90–140 minute** gaps with a configurable daily cap (default `14` clips/day) and cross-platform peak-hour learning.
 - **Daily Quota Auto-Pause & Persistent Resume:** Detects HTTP `429` or platform daily quota/rate-limit errors on any channel, halts the scheduler cleanly in SQLite without losing progress or double-posting, and surfaces a one-click **Resume Publishing** banner.
 - **Automatic Storage Cleanup:** Deletes each local clip `.mp4` immediately once all 4 platforms succeed, then automatically deletes the full-length temporary/source media once every clip from a job finishes publishing.
 - **Sequential Multi-Link FIFO Queue:** Drop a batch of stream URLs (one per line) and let the worker ingest, clip, and render links strictly in FIFO order while previously rendered clips continue drip publishing.
@@ -83,12 +83,15 @@
 | `DRY_RUN` | `true` | Safe mode: simulates Zernio uploads without external posts or file deletion |
 | `PREFER_QSV` | `true` | Prefer Intel `h264_qsv` hardware encoding; falls back to `libx264` automatically |
 | `DELETE_AFTER_PUBLISH` | `true` | Delete local clip `.mp4` (and job source media once all clips finish) in live mode |
-| `PUBLISH_MIN_DELAY_MINUTES` | `30` | Minimum randomized wait between live published clips |
-| `PUBLISH_MAX_DELAY_MINUTES` | `120` | Maximum randomized wait between live published clips |
+| `PUBLISH_MAX_PER_DAY` | `14` | Daily live publish cap across the outbox (`0` disables the cap; rendering still queues normally) |
+| `PUBLISH_MIN_DELAY_MINUTES` | `90` | Minimum randomized wait between live published clips |
+| `PUBLISH_MAX_DELAY_MINUTES` | `140` | Maximum randomized wait between live published clips |
+| `SMART_SCHEDULER_ENABLED` | `true` | Nudge off-peak drip slots forward to the next optimal local posting hour (+0–25m jitter) |
+| `SMART_SCHEDULER_MIN_SAMPLES` | `12` | Minimum clips with Zernio view metrics before switching from Learning defaults to Active peaks |
 | `GROQ_API_KEY` | — | Groq key for Whisper audio alignment and primary viral clip LLM |
 | `LLM_PRIMARY_PROVIDER` | `groq` | Primary viral selection provider (`groq` or `gemini`) |
-| `GROQ_MODEL` | `llama-3.3-70b-versatile` | Primary Groq viral clip selection LLM |
-| `GROQ_FALLBACK_MODELS` | `meta-llama/llama-4-scout-17b-16e-instruct,llama-3.1-8b-instant` | Ordered Groq fallback LLMs on transient errors/rate limits |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | Primary Groq viral clip selection LLM |
+| `GROQ_FALLBACK_MODELS` | `openai/gpt-oss-20b,qwen/qwen3.8-27b` | Ordered Groq fallback LLMs on transient errors/rate limits |
 | `GEMINI_API_KEY` | — | Google Gemini API key (backup or primary when configured) |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Primary Gemini model |
 | `GEMINI_FALLBACK_MODELS` | `gemini-3.8-flash` | Ordered Gemini fallback models on `503`/`429` |
@@ -127,6 +130,7 @@ Because Clipper Coom binds to `0.0.0.0:5050`, you can manage jobs, resume quota 
 | `POST /api/queue/{job_id}/retry` | Reset a failed/partial publish item for retry |
 | `GET /api/published` | View completed releases across platforms (with `include_dry_run` toggle) |
 | `GET /api/analytics` | Unified Dual-Zernio 4-platform totals, per-platform stats, and per-video table (`60s` cache) |
+| `GET /api/analytics/best-times` | Cross-platform normalized peak-hour breakdown (`learning` vs `active`) |
 
 ---
 

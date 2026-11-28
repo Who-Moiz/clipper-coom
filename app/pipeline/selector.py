@@ -656,7 +656,7 @@ def _groq_candidate_models(settings: Settings) -> list[str]:
         cleaned = str(raw).strip()
         if cleaned and cleaned not in models:
             models.append(cleaned)
-    return models or ["llama-3.3-70b-versatile"]
+    return models or ["openai/gpt-oss-120b"]
 
 
 def _build_groq_payload(

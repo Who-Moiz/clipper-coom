@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import logging
 import random
-from collections.abc import Callable
-from datetime import datetime, timezone
+from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 from app.config import Settings, get_settings
 from app.models import PublishItem
+from app.publisher.optimizer import (
+    DEFAULT_OPTIMAL_HOURS,
+    compute_tomorrow_first_optimal_slot,
+    find_next_optimal_slot,
+    parse_timestamp_utc,
+)
 from app.publisher.queue import PublishQueue
 from app.publisher.zernio import ZernioClient, ZernioPublishError, is_quota_error_message
 
@@ -283,16 +289,48 @@ def _resolve_drip_bounds_seconds(
     eff_min = (
         int(min_delay_minutes)
         if min_delay_minutes is not None
-        else int(getattr(client_settings, "PUBLISH_MIN_DELAY_MINUTES", 30))
+        else int(getattr(client_settings, "PUBLISH_MIN_DELAY_MINUTES", 90))
     )
     eff_max = (
         int(max_delay_minutes)
         if max_delay_minutes is not None
-        else int(getattr(client_settings, "PUBLISH_MAX_DELAY_MINUTES", 120))
+        else int(getattr(client_settings, "PUBLISH_MAX_DELAY_MINUTES", 140))
     )
     low_min = max(0, min(eff_min, eff_max))
     high_min = max(low_min, max(eff_min, eff_max))
     return low_min * 60, high_min * 60
+
+
+def _ensure_tomorrow_cap_schedule(
+    queue: PublishQueue,
+    *,
+    current_now: datetime,
+    existing_next_scheduled_at: str | None,
+    optimal_hours: Sequence[int],
+    min_delay_seconds: int,
+    local_tz: tzinfo | None,
+    jitter_fn: Callable[[int, int], int] | None,
+) -> datetime:
+    tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+    local_now = current_now.astimezone(tz)
+    tomorrow_start_local = datetime(local_now.year, local_now.month, local_now.day, 0, 0, 0, tzinfo=tz) + timedelta(
+        days=1
+    )
+    tomorrow_start_utc = tomorrow_start_local.astimezone(timezone.utc)
+    existing_dt = parse_timestamp_utc(existing_next_scheduled_at)
+
+    if existing_dt is not None and existing_dt >= tomorrow_start_utc:
+        tomorrow_slot = existing_dt
+    else:
+        tomorrow_slot = compute_tomorrow_first_optimal_slot(
+            current_now,
+            optimal_hours=optimal_hours,
+            min_delay_seconds=min_delay_seconds,
+            local_tz=tz,
+            jitter_fn=jitter_fn,
+        )
+    queue.schedule_daily_cap_wait(tomorrow_slot, now=current_now)
+    return tomorrow_slot
 
 
 def process_queue_batch(
@@ -304,19 +342,58 @@ def process_queue_batch(
     *,
     min_delay_minutes: int | None = None,
     max_delay_minutes: int | None = None,
+    max_per_day: int | None = None,
+    smart_scheduler_enabled: bool | None = None,
+    optimal_hours: Sequence[int] | None = None,
     now: datetime | None = None,
     delay_fn: Callable[[int, int], int] | None = None,
+    jitter_fn: Callable[[int, int], int] | None = None,
+    local_tz: tzinfo | None = None,
 ) -> list[PublishItem]:
-    """Claim and process strictly ONE due clip per cycle with quota pause & drip scheduling."""
+    """Claim and process strictly ONE due clip per cycle with daily cap, peak-hour & quota protection."""
     if max_items <= 0:
         return []
-    if queue.get_publisher_state().publish_paused:
-        logger.info("Publish scheduler is paused; skipping queue processing.")
-        return []
+
+    client_settings = getattr(client, "settings", None)
+    eff_dry_mode = bool(getattr(client_settings, "DRY_RUN", False))
+    eff_max_per_day = max(
+        0,
+        int(max_per_day) if max_per_day is not None else int(getattr(client_settings, "PUBLISH_MAX_PER_DAY", 14)),
+    )
+    eff_smart = (
+        bool(smart_scheduler_enabled)
+        if smart_scheduler_enabled is not None
+        else bool(getattr(client_settings, "SMART_SCHEDULER_ENABLED", True))
+    )
+    eff_hours = list(optimal_hours) if optimal_hours is not None else list(DEFAULT_OPTIMAL_HOURS)
 
     current_now = now if now is not None else datetime.now(timezone.utc)
     if current_now.tzinfo is None:
         current_now = current_now.replace(tzinfo=timezone.utc)
+
+    pub_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=local_tz)
+    if pub_state.publish_paused:
+        logger.info("Publish scheduler is paused; skipping queue processing.")
+        return []
+
+    low_sec, high_sec = _resolve_drip_bounds_seconds(client, min_delay_minutes, max_delay_minutes)
+    if not eff_dry_mode and eff_max_per_day > 0 and pub_state.daily_cap_reached:
+        tomorrow_slot = _ensure_tomorrow_cap_schedule(
+            queue,
+            current_now=current_now,
+            existing_next_scheduled_at=pub_state.next_scheduled_at,
+            optimal_hours=eff_hours,
+            min_delay_seconds=low_sec,
+            local_tz=local_tz,
+            jitter_fn=jitter_fn,
+        )
+        logger.info(
+            "Daily publish cap reached (%s/%s published today); pausing live publishes until %s.",
+            pub_state.published_today,
+            eff_max_per_day,
+            tomorrow_slot.isoformat(),
+        )
+        return []
 
     processed: list[PublishItem] = []
     item = queue.claim_next_due(now=current_now)
@@ -428,17 +505,47 @@ def process_queue_batch(
         on_item_processed(updated)
 
     if not quota_paused and updated.status == "published":
-        low_sec, high_sec = _resolve_drip_bounds_seconds(client, min_delay_minutes, max_delay_minutes)
-        delay_seconds = delay_fn(low_sec, high_sec) if delay_fn is not None else random.randint(low_sec, high_sec)
-        scheduled_next = queue.schedule_next_pending(delay_seconds, now=current_now)
-        if scheduled_next is not None:
-            logger.info(
-                "Scheduled next clip %s (%s) in %.1f minutes (%s).",
-                scheduled_next.clip_id,
-                scheduled_next.job_id,
-                delay_seconds / 60.0,
-                scheduled_next.next_attempt_at,
+        after_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=local_tz)
+        if not eff_dry_mode and eff_max_per_day > 0 and after_state.daily_cap_reached:
+            tomorrow_slot = compute_tomorrow_first_optimal_slot(
+                current_now,
+                optimal_hours=eff_hours,
+                min_delay_seconds=low_sec,
+                local_tz=local_tz,
+                jitter_fn=jitter_fn,
             )
+            scheduled_next = queue.schedule_daily_cap_wait(tomorrow_slot, now=current_now)
+            logger.info(
+                "Daily publish cap (%s/%s) reached after %s; next publish scheduled for %s.",
+                after_state.published_today,
+                eff_max_per_day,
+                updated.clip_id,
+                tomorrow_slot.isoformat(),
+            )
+        else:
+            delay_seconds = delay_fn(low_sec, high_sec) if delay_fn is not None else random.randint(low_sec, high_sec)
+            clamped_delay = max(0, int(delay_seconds))
+            candidate_utc = current_now + timedelta(seconds=clamped_delay)
+            min_allowed_utc = current_now + timedelta(seconds=low_sec)
+            if eff_smart:
+                target_utc = find_next_optimal_slot(
+                    candidate_utc,
+                    optimal_hours=eff_hours,
+                    min_allowed_utc=min_allowed_utc,
+                    local_tz=local_tz,
+                    jitter_fn=jitter_fn,
+                )
+            else:
+                target_utc = candidate_utc
+            scheduled_next = queue.schedule_next_at(target_utc, now=current_now)
+            if scheduled_next is not None:
+                logger.info(
+                    "Scheduled next clip %s (%s) in %.1f minutes (%s).",
+                    scheduled_next.clip_id,
+                    scheduled_next.job_id,
+                    (target_utc - current_now).total_seconds() / 60.0,
+                    scheduled_next.next_attempt_at,
+                )
 
     processed.append(updated)
     return processed

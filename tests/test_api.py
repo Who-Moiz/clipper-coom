@@ -84,6 +84,8 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         index_resp = client.get("/")
         assert index_resp.status_code == 200
         assert "Clipper Coom" in index_resp.text
+        assert "daily-cap-badge" in index_resp.text
+        assert "Optimal Posting Times" in index_resp.text
         assert "/static/app.js" in index_resp.text
         assert "/static/styles.css" in index_resp.text
 
@@ -112,6 +114,7 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         js_resp = client.get("/static/app.js")
         assert js_resp.status_code == 200
         assert "/api/jobs" in js_resp.text
+        assert "/api/analytics/best-times" in js_resp.text
 
         favicon_resp = client.get("/favicon.ico")
         assert favicon_resp.status_code == 204
@@ -153,8 +156,10 @@ def test_health_and_config_do_not_expose_secrets(tmp_path: Path) -> None:
             "target_width",
             "target_height",
             "delete_after_publish",
+            "publish_max_per_day",
             "publish_min_delay_minutes",
             "publish_max_delay_minutes",
+            "smart_scheduler_enabled",
             "llm_primary_provider",
             "zernio_api_url",
             "has_groq_key",
@@ -164,8 +169,10 @@ def test_health_and_config_do_not_expose_secrets(tmp_path: Path) -> None:
             "data_dir",
             "output_dir",
         }
-        assert c_data["publish_min_delay_minutes"] == 30
-        assert c_data["publish_max_delay_minutes"] == 120
+        assert c_data["publish_max_per_day"] == 14
+        assert c_data["publish_min_delay_minutes"] == 90
+        assert c_data["publish_max_delay_minutes"] == 140
+        assert c_data["smart_scheduler_enabled"] is True
         assert c_data["llm_primary_provider"] == "groq"
         assert c_data["has_groq_key"] is True
         assert c_data["has_gemini_key"] is True
@@ -966,3 +973,351 @@ def test_dual_zernio_analytics_aggregation_cache_and_402_partial(tmp_path: Path,
         assert d3["platforms"]["tiktok"]["analytics_unavailable"] is True
         assert d3["platforms"]["youtube"]["views"] == 2200
         assert d3["totals"]["views"] == 3000
+
+
+def test_immediate_per_clip_enqueue_and_scheduler_trigger_without_step5_duplicates(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from app.service import PipelineService
+
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "DRY_RUN": False,
+            "PREFER_QSV": False,
+        }
+    )
+    svc = PipelineService(settings)
+
+    words = [
+        TranscriptWord(word="Clip", start=1.0, end=2.0),
+        TranscriptWord(word="one", start=2.1, end=3.0),
+        TranscriptWord(word="Clip", start=60.0, end=61.0),
+        TranscriptWord(word="two", start=61.1, end=62.0),
+    ]
+    tx = TranscriptResult(
+        language="en",
+        duration=150.0,
+        text="Clip one Clip two",
+        segments=[
+            TranscriptSegment(id=0, start=0.0, end=45.0, text="Clip one", words=words[:2]),
+            TranscriptSegment(id=1, start=55.0, end=105.0, text="Clip two", words=words[2:]),
+        ],
+        words=words,
+    )
+
+    def fake_ingest(source: str, work_dir: Path, *, settings=None) -> AudioIngestResult:
+        audio = work_dir / "ingest_audio.mp3"
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"ID3")
+        return AudioIngestResult(
+            source=source,
+            is_remote=False,
+            audio_path=audio,
+            duration=150.0,
+            title="VOD",
+            creator="Tester",
+            game="Valorant",
+            metadata={"title": "VOD"},
+        )
+
+    def fake_select(transcript, metadata, cfg, max_clips=None, *, warnings_out=None):
+        return [
+            ClipCandidate(
+                clip_id="clip_01",
+                title="First Viral Clip",
+                hook="Look!",
+                start=0.0,
+                end=45.0,
+                duration=45.0,
+                viral_score=96.0,
+                reason="Peak 1",
+                creator="Tester",
+                game="Valorant",
+                tags=["valorant"],
+            ),
+            ClipCandidate(
+                clip_id="clip_02",
+                title="Second Viral Clip",
+                hook="Wait!",
+                start=55.0,
+                end=100.0,
+                duration=45.0,
+                viral_score=92.0,
+                reason="Peak 2",
+                creator="Tester",
+                game="Valorant",
+                tags=["valorant"],
+            ),
+        ]
+
+    def fake_download(source, start, end, output_path: Path, *, settings=None) -> Path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"raw")
+        return output_path
+
+    def fake_framing(video_path: Path, sample_fps: float = 1.0):
+        return [FramingDecision(start=0.0, end=45.0, mode="full_screen")]
+
+    def fake_ass(words, clip_start, clip_end, output_ass_path: Path, framing_mode="full_screen") -> Path:
+        output_ass_path.parent.mkdir(parents=True, exist_ok=True)
+        output_ass_path.write_text("[Script Info]\n", encoding="utf-8")
+        return output_ass_path
+
+    observed_during_clip2: dict[str, object] = {}
+    trigger_calls: list[bool] = []
+    real_trigger = svc.trigger_publish_scheduler
+
+    def tracked_trigger(*, now=None) -> bool:
+        res = real_trigger(now=now)
+        trigger_calls.append(res)
+        return res
+
+    monkeypatch.setattr(svc, "trigger_publish_scheduler", tracked_trigger)
+
+    render_count = {"n": 0}
+
+    def fake_render(input_path, output_path: Path, framing_decisions, ass_path=None, **kwargs) -> RenderResult:
+        render_count["n"] += 1
+        clip_id = kwargs.get("clip_id") or output_path.stem
+        if render_count["n"] == 2:
+            # Clip 1 MUST already be in publish_queue & scheduler triggered BEFORE Clip 2 renders!
+            queued_now = svc.queue.list_items()
+            observed_during_clip2["queue_len"] = len(queued_now)
+            observed_during_clip2["first_clip_id"] = queued_now[0].clip_id if queued_now else None
+            observed_during_clip2["trigger_count"] = len(trigger_calls)
+            cur_job = svc.get_job(clip_id.rsplit("_clip_", 1)[0])
+            observed_during_clip2["job_status"] = cur_job.status if cur_job else None
+            observed_during_clip2["job_pub_count"] = len(cur_job.publish_jobs) if cur_job else 0
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"rendered-mp4")
+        return RenderResult(
+            clip_id=clip_id,
+            output_path=str(output_path),
+            ass_path=str(ass_path) if ass_path else None,
+            width=1080,
+            height=1920,
+            duration=45.0,
+            encoder_used="libx264",
+            framing_mode="full_screen",
+            preview_frames=[],
+        )
+
+    monkeypatch.setattr("app.service.ingest_audio", fake_ingest)
+    monkeypatch.setattr("app.service.transcribe_audio", lambda *a, **kw: tx)
+    monkeypatch.setattr("app.service.select_viral_clips", fake_select)
+    monkeypatch.setattr("app.service.download_clip_section", fake_download)
+    monkeypatch.setattr("app.service.analyze_framing", fake_framing)
+    monkeypatch.setattr("app.service.generate_ass_subtitles", fake_ass)
+    monkeypatch.setattr("app.service.render_vertical_clip", fake_render)
+
+    from app.models import PipelineRequest
+
+    job = svc.create_job(PipelineRequest(source="vod.mp4", max_clips=2, dry_run=False, prefer_qsv=False))
+    completed = svc.run_job(job.job_id)
+
+    assert completed.status == "completed"
+    assert observed_during_clip2["queue_len"] == 1
+    assert observed_during_clip2["first_clip_id"] == f"{job.job_id}_clip_01"
+    assert observed_during_clip2["trigger_count"] == 1
+    assert observed_during_clip2["job_status"] == "running"
+    assert observed_during_clip2["job_pub_count"] == 1
+
+    # Step 5 deduplicates cleanly: strictly 2 queue items total, no duplicates
+    all_q = svc.queue.list_items()
+    assert len(all_q) == 2
+    assert len(completed.publish_jobs) == 2
+    assert len(trigger_calls) == 2
+    assert trigger_calls == [True, True]
+
+    # Cooldown and pause checks on trigger_publish_scheduler
+    t0 = datetime(2026, 3, 1, 12, 0, 0, tzinfo=timezone.utc)
+    svc.queue.schedule_next_pending(1800, now=t0)
+    svc._scheduler_wake_event.clear()
+    assert svc.trigger_publish_scheduler(now=t0 + timedelta(minutes=5)) is False
+    assert svc._scheduler_wake_event.is_set() is False
+
+    assert svc.trigger_publish_scheduler(now=t0 + timedelta(minutes=30)) is True
+    assert svc._scheduler_wake_event.is_set() is True
+
+    svc.queue.pause_publishing(platform="youtube", reason="Daily quota")
+    svc._scheduler_wake_event.clear()
+    assert svc.trigger_publish_scheduler(now=t0 + timedelta(minutes=31)) is False
+
+
+def test_daily_cap_queue_state_and_best_times_endpoint(tmp_path: Path, monkeypatch) -> None:
+    from datetime import datetime, timedelta
+
+    import httpx
+
+    from app.publisher import MultiPlatformPublisher, ZernioClient
+
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "DRY_RUN": False,
+            "PUBLISH_MAX_PER_DAY": 14,
+            "SMART_SCHEDULER_ENABLED": True,
+            "SMART_SCHEDULER_MIN_SAMPLES": 12,
+            "ZERNIO_API_KEY": "z_pri",
+            "ZERNIO_API_KEY_2": "z_sec",
+        }
+    )
+    app = create_app(settings)
+    svc = app.state.service
+
+    local_now = datetime.now().astimezone()
+    local_morning = local_now.replace(hour=1, minute=0, second=0, microsecond=0)
+    for idx in range(1, 15):
+        item = svc.queue.enqueue(
+            clip_id=f"api-cap-{idx:02d}",
+            video_path=str(settings.OUTPUT_DIR / f"api_cap_{idx:02d}.mp4"),
+            caption=f"Published {idx}",
+            platforms=["youtube", "facebook", "tiktok", "instagram"],
+            dry_run=False,
+        )
+        svc.queue.mark_succeeded(
+            item.job_id,
+            external_post_id=f"ext_{idx}",
+            dry_run=False,
+            now=local_morning + timedelta(minutes=idx * 10),
+        )
+
+    pending_item = svc.queue.enqueue(
+        clip_id="api-cap-15",
+        video_path=str(settings.OUTPUT_DIR / "api_cap_15.mp4"),
+        caption="Pending 15",
+        platforms=["youtube", "facebook", "tiktok", "instagram"],
+        dry_run=False,
+    )
+
+    pri_posts = []
+    sec_posts = []
+    for idx in range(12):
+        pub_iso = f"2026-03-01T{20 if idx < 6 else 10:02d}:15:00Z"
+        sec_posts.append(
+            {
+                "_id": f"shared_{idx}",
+                "publishedAt": pub_iso,
+                "platforms": [
+                    {
+                        "platform": "youtube",
+                        "platformPostId": f"yt_{idx}",
+                        "analytics": {"views": 2500 if idx < 6 else 250},
+                    },
+                    {
+                        "platform": "facebook",
+                        "platformPostId": f"fb_{idx}",
+                        "analytics": {"views": 1200 if idx < 6 else 120},
+                    },
+                ],
+            }
+        )
+        pri_posts.append(
+            {
+                "_id": f"shared_{idx}",
+                "publishedAt": pub_iso,
+                "platforms": [
+                    {
+                        "platform": "tiktok",
+                        "platformPostId": f"tt_{idx}",
+                        "analytics": {"views": 9000 if idx < 6 else 10000},
+                    },
+                    {
+                        "platform": "instagram",
+                        "platformPostId": f"ig_{idx}",
+                        "analytics": {"views": 3000 if idx < 6 else 300},
+                    },
+                ],
+            }
+        )
+
+    state_flags = {"with_samples": False}
+
+    def _pri_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/analytics/dashboard"):
+            return httpx.Response(200, json={"totals": {}})
+        return httpx.Response(200, json={"posts": pri_posts if state_flags["with_samples"] else []})
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/analytics/dashboard"):
+            return httpx.Response(200, json={"totals": {}})
+        return httpx.Response(200, json={"posts": sec_posts if state_flags["with_samples"] else []})
+
+    def _make_pub(*a, **kw):
+        return MultiPlatformPublisher(
+            settings=settings,
+            zernio_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_pri_handler)),
+                api_key=settings.ZERNIO_API_KEY,
+                provider_label="zernio",
+            ),
+            zernio_secondary_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_sec_handler)),
+                api_key=settings.ZERNIO_API_KEY_2,
+                provider_label="zernio_2",
+            ),
+        )
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+
+    with TestClient(app) as client:
+        cfg_data = client.get("/api/config").json()
+        assert cfg_data["publish_max_per_day"] == 14
+        assert cfg_data["smart_scheduler_enabled"] is True
+
+        # 1. Queue process enforces cap=14, keeps clip 15 pending, and sets next_scheduled_at for tomorrow.
+        proc = client.post("/api/queue/process", json={"max_items": 5, "dry_run": False})
+        assert proc.status_code == 200
+        assert proc.json()["count"] == 0
+        assert svc.queue.get(pending_item.job_id).status == "pending"  # type: ignore[union-attr]
+
+        # Rendering / enqueuing continues uninterrupted even after daily cap is reached.
+        extra_item = svc.queue.enqueue(
+            clip_id="api-cap-16",
+            video_path=str(settings.OUTPUT_DIR / "api_cap_16.mp4"),
+            caption="Pending 16",
+            platforms=["youtube", "facebook", "tiktok", "instagram"],
+            dry_run=False,
+        )
+        assert extra_item.status == "pending"
+
+        q_state = client.get("/api/queue/state").json()
+        assert q_state["daily_cap_reached"] is True
+        assert q_state["published_today"] == 14
+        assert q_state["publish_max_per_day"] == 14
+        assert q_state["next_scheduled_at"] is not None
+
+        # 2. Cold-start learning response from /api/analytics/best-times
+        cold_resp = client.get("/api/analytics/best-times?refresh=true")
+        assert cold_resp.status_code == 200
+        cold_data = cold_resp.json()
+        assert cold_data["mode"] == "learning"
+        assert cold_data["sample_count"] == 0
+        assert cold_data["min_samples"] == 12
+        assert cold_data["top_hours"] == [11, 12, 13, 14, 15, 18, 19, 20, 21, 22, 23]
+        assert len(cold_data["hourly_breakdown"]) == 24
+        assert {
+            "hour",
+            "normalized_score",
+            "avg_views",
+            "posts_count",
+            "platform_breakdown",
+        }.issubset(cold_data["hourly_breakdown"][0].keys())
+
+        # 3. Active cross-platform peak-hour learning once >= 12 samples exist
+        state_flags["with_samples"] = True
+        active_resp = client.get("/api/analytics/best-times?refresh=true")
+        assert active_resp.status_code == 200
+        active_data = active_resp.json()
+        assert active_data["mode"] == "active"
+        assert active_data["sample_count"] == 12
+        winning_hour = datetime.fromisoformat("2026-03-01T20:15:00+00:00").astimezone().hour
+        losing_hour = datetime.fromisoformat("2026-03-01T10:15:00+00:00").astimezone().hour
+        assert winning_hour in active_data["top_hours"]
+        assert losing_hour not in active_data["top_hours"]
+        assert len(active_data["hourly_breakdown"]) == 24

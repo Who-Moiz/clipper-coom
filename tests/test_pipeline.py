@@ -953,16 +953,16 @@ def test_groq_429_retry_after_and_model_switch_and_pass2_align(tmp_path: Path) -
 def test_gemini_503_429_retries_and_fallback_models(tmp_path: Path) -> None:
     default_settings = Settings(_env_file=None)
     assert default_settings.LLM_PRIMARY_PROVIDER == "groq"
-    assert default_settings.GROQ_MODEL == "llama-3.3-70b-versatile"
+    assert default_settings.GROQ_MODEL == "openai/gpt-oss-120b"
     assert default_settings.GROQ_FALLBACK_MODELS == [
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
     ]
     assert default_settings.GEMINI_MODEL == "gemini-3.5-flash-lite"
     assert default_settings.GEMINI_FALLBACK_MODELS == ["gemini-3.8-flash"]
     assert default_settings.GEMINI_MAX_RETRIES == 4
     assert default_settings.GEMINI_RETRY_DELAYS == (2.0, 5.0, 12.0, 25.0)
-    csv_groq_models = "meta-llama/llama-4-scout-17b-16e-instruct, llama-3.1-8b-instant"
+    csv_groq_models = "openai/gpt-oss-20b, qwen/qwen3.8-27b"
     csv_settings = Settings(
         _env_file=None,
         GEMINI_FALLBACK_MODELS="gemini-3.5-flash-lite, gemini-3.8-flash",  # type: ignore[arg-type]
@@ -970,19 +970,19 @@ def test_gemini_503_429_retries_and_fallback_models(tmp_path: Path) -> None:
     )
     assert csv_settings.GEMINI_FALLBACK_MODELS == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
     assert csv_settings.GROQ_FALLBACK_MODELS == [
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
     ]
     env_file = tmp_path / ".env.csv_test"
     env_file.write_text(
-        "GROQ_FALLBACK_MODELS=meta-llama/llama-4-scout-17b-16e-instruct,llama-3.1-8b-instant\n"
+        "GROQ_FALLBACK_MODELS=openai/gpt-oss-20b,qwen/qwen3.8-27b\n"
         'GEMINI_FALLBACK_MODELS=["gemini-3.8-flash", "gemini-3.5-flash-lite"]\n',
         encoding="utf-8",
     )
     env_settings = Settings(_env_file=env_file)
     assert env_settings.GROQ_FALLBACK_MODELS == [
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
     ]
     assert env_settings.GEMINI_FALLBACK_MODELS == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
@@ -1182,7 +1182,7 @@ def test_gemini_all_models_unavailable_falls_back_to_groq_llm() -> None:
         GEMINI_MODEL="gemini-3.5-flash-lite",
         GEMINI_FALLBACK_MODELS=["gemini-3.8-flash"],
         GROQ_API_KEY="gsk_selector_backup",
-        GROQ_MODEL="llama-3.3-70b-versatile",
+        GROQ_MODEL="openai/gpt-oss-120b",
         DRY_RUN=False,
     )
     warnings_out: list[str] = []
@@ -1200,8 +1200,8 @@ def test_gemini_all_models_unavailable_falls_back_to_groq_llm() -> None:
     assert len(clips) == 2
     titles = {c.title for c in clips}
     assert titles == {"Opening Clutch Save", "Comeback Finale"}
-    assert ("groq", "llama-3.3-70b-versatile") in call_log
-    assert any("llama-3.3-70b-versatile" in w for w in warnings_out)
+    assert ("groq", "openai/gpt-oss-120b") in call_log
+    assert any("openai/gpt-oss-120b" in w for w in warnings_out)
     assert 1.5 in sleeps
 
 
@@ -1230,7 +1230,7 @@ def test_groq_primary_routing_with_fallback_and_gemini_backup() -> None:
             call_log.append(("groq", model))
             if win_tracker["win"] == 0:
                 # Primary Groq hits 503 once; second Groq model succeeds cleanly!
-                if model == "llama-3.3-70b-versatile":
+                if model == "openai/gpt-oss-120b":
                     return httpx.Response(503, json={"error": "Groq transient busy"})
                 win_tracker["win"] = 1
                 return httpx.Response(
@@ -1319,8 +1319,8 @@ def test_groq_primary_routing_with_fallback_and_gemini_backup() -> None:
     assert len(clips) == 2
     assert {c.title for c in clips} == {"Groq Scout Clutch", "Gemini Backup Comeback"}
     # Groq ran BEFORE Gemini on window 1
-    assert call_log[0] == ("groq", "llama-3.3-70b-versatile")
-    assert ("groq", "meta-llama/llama-4-scout-17b-16e-instruct") in call_log
+    assert call_log[0] == ("groq", "openai/gpt-oss-120b")
+    assert ("groq", "openai/gpt-oss-20b") in call_log
     assert ("gemini", "gemini-3.5-flash-lite") in call_log
     assert len(warnings_out) >= 1
 
@@ -1356,7 +1356,7 @@ def test_circuit_breaker_disables_404_and_daily_quota_429_across_windows() -> No
         body = json.loads(request.read().decode("utf-8"))
         model = body["model"]
         call_counts[model] = call_counts.get(model, 0) + 1
-        if model == "llama-3.3-70b-versatile":
+        if model == "openai/gpt-oss-120b":
             return httpx.Response(429, json={"error": "Rate limit reached: tokens per day (TPD) exceeded"})
         return httpx.Response(
             200,
@@ -1392,8 +1392,8 @@ def test_circuit_breaker_disables_404_and_daily_quota_429_across_windows() -> No
         GEMINI_MODEL="gemini-3.5-flash-lite",
         GEMINI_FALLBACK_MODELS=["gemini-3.8-flash"],
         GROQ_API_KEY="gsk_key",
-        GROQ_MODEL="llama-3.3-70b-versatile",
-        GROQ_FALLBACK_MODELS=["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.1-8b-instant"],
+        GROQ_MODEL="openai/gpt-oss-120b",
+        GROQ_FALLBACK_MODELS=["openai/gpt-oss-20b", "qwen/qwen3.8-27b"],
         GEMINI_MAX_RETRIES=4,
         DRY_RUN=False,
     )
@@ -1411,8 +1411,8 @@ def test_circuit_breaker_disables_404_and_daily_quota_429_across_windows() -> No
     # Each 404 / daily-quota-429 model called ONCE total across BOTH windows (0 retries & skipped on window 2)!
     assert call_counts["gemini-3.5-flash-lite"] == 1
     assert call_counts["gemini-3.8-flash"] == 1
-    assert call_counts["llama-3.3-70b-versatile"] == 1
+    assert call_counts["openai/gpt-oss-120b"] == 1
     # Working fallback model handled both windows cleanly
-    assert call_counts["meta-llama/llama-4-scout-17b-16e-instruct"] == 2
+    assert call_counts["openai/gpt-oss-20b"] == 2
     # Zero retry backoff sleeps occurred (only the single 1.5s inter-window pacing delay)
     assert sleeps == [1.5]

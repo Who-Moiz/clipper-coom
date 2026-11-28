@@ -1,5 +1,11 @@
 """Persistent publishing queue and dual-account Zernio social publisher."""
 
+from app.publisher.optimizer import (
+    DEFAULT_OPTIMAL_HOURS,
+    compute_optimal_posting_hours,
+    compute_tomorrow_first_optimal_slot,
+    find_next_optimal_slot,
+)
 from app.publisher.queue import PublishQueue
 from app.publisher.router import (
     DEFAULT_PUBLISH_PLATFORMS,
@@ -18,6 +24,7 @@ from app.publisher.zernio import (
 )
 
 __all__ = [
+    "DEFAULT_OPTIMAL_HOURS",
     "DEFAULT_PUBLISH_PLATFORMS",
     "MultiPlatformPublisher",
     "PRIMARY_ZERNIO_PLATFORMS",
@@ -26,6 +33,9 @@ __all__ = [
     "ZernioClient",
     "ZernioPublishError",
     "build_post_caption",
+    "compute_optimal_posting_hours",
+    "compute_tomorrow_first_optimal_slot",
+    "find_next_optimal_slot",
     "format_description_with_hashtags",
     "is_quota_error_message",
     "is_retryable_status",

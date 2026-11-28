@@ -194,12 +194,13 @@
           <div>
             <h2 id="queue-heading">Zernio Publish Queue (Pending Only)</h2>
             <p class="panel-subtitle">
-              Strict 1-by-1 drip outbox (30&ndash;120 min gaps) with automatic quota pause.
+              Strict 1-by-1 drip outbox (<span id="queue-drip-range">90&ndash;140 min gaps</span>) with daily cap &amp; automatic quota pause.
               <strong id="queue-mode-note">DRY_RUN mode active &mdash; simulated responses only.</strong>
               <span id="queue-next-schedule" class="schedule-note"></span>
             </p>
           </div>
           <div class="panel-actions">
+            <span id="daily-cap-badge" class="count-badge" title="Live clips published today vs daily cap">Published Today: 0 / 14</span>
             <span id="queue-count" class="count-badge">0 items</span>
             <button id="process-queue-btn" type="button" class="btn btn-secondary">Publish Next Clip</button>
             <button id="refresh-queue-btn" type="button" class="btn btn-ghost">Refresh</button>
@@ -315,6 +316,31 @@
           </div>
         </div>
         <div id="analytics-platform-grid" class="platform-grid"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="best-times-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="best-times-heading">Optimal Posting Times (All Platforms)</h2>
+            <p class="panel-subtitle">
+              Cross-platform peak-hour learning normalized evenly across YouTube, Facebook, TikTok &amp; Instagram.
+              <span id="best-times-mode-note" class="schedule-note"></span>
+            </p>
+          </div>
+          <div class="panel-actions">
+            <span id="best-times-mode-badge" class="status-pill status-queued">Learning</span>
+            <span id="best-times-samples-badge" class="count-badge">0 / 12 samples</span>
+          </div>
+        </div>
+        <div id="best-times-summary" class="best-times-summary"></div>
+        <div
+          id="best-times-chart"
+          class="best-times-chart"
+          role="region"
+          aria-label="24-hour cross-platform average performance bar chart"
+        >
+          <div class="empty-state">Loading optimal posting hours...</div>
+        </div>
       </section>
 
       <section class="panel" aria-labelledby="analytics-table-heading">
