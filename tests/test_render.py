@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from app.models import FramingBox, FramingDecision, TranscriptWord
-from app.render.captions import escape_ffmpeg_filter_path, generate_ass_subtitles
+from app.render.captions import escape_ffmpeg_filter_path, generate_ass_subtitles, make_windows_safe_name
 from app.render.framing import analyze_framing
 from app.render.renderer import (
     _QSV_PROBE_CACHE,
@@ -488,4 +488,79 @@ def test_renderer_resets_pts_before_ass_burn_in(tmp_path: Path) -> None:
     assert "setpts=PTS-STARTPTS" in graph
     assert "ass=filename=" in graph
     assert graph.index("setpts=PTS-STARTPTS") < graph.index("ass=filename=")
+
+
+def test_render_uses_filter_complex_script_and_bounds_windows_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    safe_short = make_windows_safe_name("normal_clip_01", max_len=48)
+    assert safe_short == "normal_clip_01"
+    safe_long = make_windows_safe_name("very_long_" + ("x" * 180) + ":<>?", max_len=48)
+    assert len(safe_long) <= 48
+    assert ":" not in safe_long and "<" not in safe_long
+
+    full_video = _create_full_screen_fixture(tmp_path, duration=2.0)
+    deep_sub_dir = tmp_path / ("nested_" * 20)
+    ass_path = generate_ass_subtitles(
+        [TranscriptWord(word="Hello!", start=0.2, end=0.8)],
+        clip_start=0.0,
+        clip_end=2.0,
+        output_ass_path=deep_sub_dir / "long_clip_subtitles.ass",
+        framing_mode="split_screen",
+    )
+
+    # 120 alternating framing segments would produce >35,000-char inline -filter_complex (WinError 206).
+    many_decisions = [
+        FramingDecision(
+            start=round(i * (2.0 / 120.0), 3),
+            end=round((i + 1) * (2.0 / 120.0), 3),
+            mode="split_screen" if i % 2 == 0 else "full_screen",
+            face_box=FramingBox(x=20 + (i % 10) * 20, y=20, width=280, height=210) if i % 2 == 0 else None,
+        )
+        for i in range(120)
+    ]
+
+    recorded_cmds: list[list[str]] = []
+    recorded_flags: list[str] = []
+    recorded_script_len = {"chars": 0}
+    real_run = subprocess.run
+    out_path = tmp_path / "script_render.mp4"
+
+    def spy_run(cmd, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if isinstance(cmd, list) and str(out_path) in cmd:
+            for flag in ("-/filter_complex", "-filter_complex_script"):
+                if flag in cmd:
+                    recorded_cmds.append(list(cmd))
+                    recorded_flags.append(flag)
+                    script_file = Path(cmd[cmd.index(flag) + 1])
+                    recorded_script_len["chars"] = len(script_file.read_text(encoding="utf-8"))
+                    break
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    long_clip_id = "job_abc_" + ("dynamic_" * 16)
+    result = render_vertical_clip(
+        full_video,
+        out_path,
+        many_decisions,
+        ass_path=ass_path,
+        prefer_qsv=False,
+        clip_id=long_clip_id,
+    )
+
+    assert out_path.is_file()
+    assert result.width == 1080 and result.height == 1920
+    assert recorded_cmds, "Expected FFmpeg render command to use -/filter_complex or -filter_complex_script"
+    assert recorded_flags[-1] in {"-/filter_complex", "-filter_complex_script"}
+    render_cmd = recorded_cmds[-1]
+    assert "-filter_complex" not in render_cmd
+    total_cli_len = sum(len(part) + 1 for part in render_cmd)
+    assert total_cli_len < 2000, f"CLI length {total_cli_len} must stay compact under Windows 32k limit"
+    assert recorded_script_len["chars"] > 15000
+    assert len(result.preview_frames) == 3
+    for pf in result.preview_frames:
+        assert Path(pf).is_file()
+        assert len(Path(pf).parent.name) <= 48
+        assert len(Path(pf).name) <= 56
 

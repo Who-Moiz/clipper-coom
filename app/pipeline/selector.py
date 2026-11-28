@@ -8,6 +8,7 @@ import math
 import random
 import re
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
 import httpx
@@ -24,8 +25,15 @@ _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _DEFAULT_GEMINI_MAX_RETRIES = 4
 _DEFAULT_GEMINI_RETRY_DELAYS = (2.0, 5.0, 12.0, 25.0)
 _DEFAULT_WINDOW_PACE_SECONDS = 1.5
+_MAX_413_SPLIT_DEPTH = 4
 _DAILY_QUOTA_429_PATTERN = re.compile(
     r"free_tier_requests|requests per day|tokens per day|\brpd\b|\btpd\b",
+    re.IGNORECASE,
+)
+_PAYLOAD_TOO_LARGE_PATTERN = re.compile(
+    r"request\s+too\s+large|payload\s+too\s+large|context_length_exceeded"
+    r"|reduce\s+(?:the\s+)?(?:message|length|tokens)"
+    r"|tokens\s+per\s+minute.*limit\s+\d+,\s*requested\s+\d+",
     re.IGNORECASE,
 )
 
@@ -545,6 +553,14 @@ def _gemini_candidate_models(settings: Settings) -> list[str]:
     return models or ["gemini-3.5-flash-lite"]
 
 
+@dataclass(frozen=True)
+class _PostJsonResult:
+    parsed: tuple[dict[str, Any], list[dict[str, Any]]] | None
+    error: str | None
+    try_next_model: bool
+    payload_too_large: bool = False
+
+
 def is_model_circuit_breaker_trigger(status_code: int, body_text: str) -> tuple[bool, str | None]:
     """Return (True, reason) for permanent/daily model errors (HTTP 404 or daily-quota HTTP 429)."""
     if status_code == 404:
@@ -552,6 +568,174 @@ def is_model_circuit_breaker_trigger(status_code: int, body_text: str) -> tuple[
     if status_code == 429 and _DAILY_QUOTA_429_PATTERN.search(body_text or ""):
         return True, "HTTP 429 daily quota exhausted"
     return False, None
+
+
+def is_payload_too_large_error(status_code: int, body_text: str) -> bool:
+    """Return True for HTTP 413 or explicit request/TPM/context size rejections."""
+    if status_code == 413:
+        return True
+    if status_code in {400, 429} and _PAYLOAD_TOO_LARGE_PATTERN.search(body_text or ""):
+        return True
+    return False
+
+
+def _estimate_prompt_tokens(prompt: str, extra_text: str = "") -> int:
+    combined = f"{extra_text}\n{prompt}" if extra_text else prompt
+    word_est = int(len(combined.split()) * 1.45)
+    char_est = math.ceil(len(combined) / 3.2)
+    return max(word_est, char_est)
+
+
+def _split_transcript_window(
+    window_transcript: TranscriptResult,
+    window_start: float,
+    window_end: float,
+    *,
+    max_duration: float,
+) -> list[tuple[float, float, TranscriptResult]]:
+    """Split an oversized transcript window into two strictly smaller overlapping halves."""
+    orig_formatted_len = len(_format_transcript_for_prompt(window_transcript))
+    total_dur = max(window_transcript.duration, window_end)
+    segs = window_transcript.segments
+    words = window_transcript.words
+
+    if len(segs) >= 2:
+        span = max(0.1, window_end - window_start)
+        mid_time = window_start + span / 2.0
+        overlap = min(max_duration * 0.75, span * 0.15) if span > max_duration * 2.2 else 0.0
+        time_ranges = (
+            (window_start, min(window_end, round(mid_time + overlap, 3))),
+            (max(window_start, round(mid_time - overlap, 3)), window_end),
+        )
+        sub_windows: list[tuple[float, float, TranscriptResult]] = []
+        valid_time_split = True
+        for sub_start, sub_end in time_ranges:
+            sub_segs = [s for s in segs if s.end > sub_start and s.start < sub_end]
+            if not sub_segs or len(sub_segs) >= len(segs):
+                valid_time_split = False
+                break
+            sub_words = [w for w in words if w.end > sub_start and w.start < sub_end]
+            sub_text = " ".join(s.text for s in sub_segs if s.text).strip()
+            sub_tx = TranscriptResult(
+                language=window_transcript.language,
+                duration=total_dur,
+                text=sub_text,
+                segments=sub_segs,
+                words=sub_words,
+            )
+            if len(_format_transcript_for_prompt(sub_tx)) >= int(orig_formatted_len * 0.90):
+                valid_time_split = False
+                break
+            sub_windows.append((sub_start, sub_end, sub_tx))
+        if valid_time_split and len(sub_windows) == 2:
+            return sub_windows
+
+        # Fallback: split cleanly by segment index (or char weight) when timestamps cluster unevenly.
+        mid_idx = len(segs) // 2
+        left_segs = segs[:mid_idx]
+        right_segs = segs[mid_idx:]
+        if left_segs and right_segs:
+            left_end = min(window_end, max(window_start + 0.1, left_segs[-1].end))
+            right_start = max(window_start, min(window_end - 0.1, right_segs[0].start))
+            out: list[tuple[float, float, TranscriptResult]] = []
+            for s_start, s_end, s_list in (
+                (window_start, max(left_end, window_start + 0.1), left_segs),
+                (right_start, max(window_end, right_start + 0.1), right_segs),
+            ):
+                s_words = [w for w in words if w.end > s_start and w.start < s_end]
+                s_text = " ".join(s.text for s in s_list if s.text).strip()
+                out.append(
+                    (
+                        round(s_start, 3),
+                        round(s_end, 3),
+                        TranscriptResult(
+                            language=window_transcript.language,
+                            duration=total_dur,
+                            text=s_text,
+                            segments=s_list,
+                            words=s_words,
+                        ),
+                    )
+                )
+            return out
+
+    if len(words) >= 4:
+        mid_w = len(words) // 2
+        left_words = words[:mid_w]
+        right_words = words[mid_w:]
+        left_end = min(window_end, max(window_start + 0.1, left_words[-1].end))
+        right_start = max(window_start, min(window_end - 0.1, right_words[0].start))
+        return [
+            (
+                round(window_start, 3),
+                round(left_end, 3),
+                TranscriptResult(
+                    language=window_transcript.language,
+                    duration=total_dur,
+                    text=" ".join(w.word for w in left_words).strip(),
+                    segments=[],
+                    words=left_words,
+                ),
+            ),
+            (
+                round(right_start, 3),
+                round(window_end, 3),
+                TranscriptResult(
+                    language=window_transcript.language,
+                    duration=total_dur,
+                    text=" ".join(w.word for w in right_words).strip(),
+                    segments=[],
+                    words=right_words,
+                ),
+            ),
+        ]
+
+    raw_text = (window_transcript.text or (segs[0].text if segs else "")).strip()
+    if len(raw_text) >= 120:
+        half = len(raw_text) // 2
+        split_at = raw_text.rfind(" ", 0, half)
+        if split_at <= 0:
+            split_at = half
+        left_text = raw_text[:split_at].strip()
+        right_text = raw_text[split_at:].strip()
+        if left_text and right_text:
+            ratio = len(left_text) / float(len(raw_text))
+            mid_t = round(window_start + (window_end - window_start) * ratio, 3)
+            seg_base_id = segs[0].id if segs else 0
+            return [
+                (
+                    round(window_start, 3),
+                    mid_t,
+                    TranscriptResult(
+                        language=window_transcript.language,
+                        duration=total_dur,
+                        text=left_text,
+                        segments=[
+                            TranscriptSegment(id=seg_base_id, start=round(window_start, 3), end=mid_t, text=left_text)
+                        ]
+                        if segs
+                        else [],
+                    ),
+                ),
+                (
+                    mid_t,
+                    round(window_end, 3),
+                    TranscriptResult(
+                        language=window_transcript.language,
+                        duration=total_dur,
+                        text=right_text,
+                        segments=[
+                            TranscriptSegment(
+                                id=seg_base_id + 1, start=mid_t, end=round(window_end, 3), text=right_text
+                            )
+                        ]
+                        if segs
+                        else [],
+                    ),
+                ),
+            ]
+
+    return []
 
 
 def _parse_retry_after_seconds(header_value: str | None) -> float | None:
@@ -588,10 +772,15 @@ def _post_json_with_retry(
     max_retries: int,
     retry_delays: tuple[float, ...],
     disabled_models: set[str] | None = None,
-) -> tuple[tuple[dict[str, Any], list[dict[str, Any]]] | None, str | None, bool]:
-    """POST JSON payload with per-job circuit breaker (404 / daily 429) and transient backoff."""
+) -> _PostJsonResult:
+    """POST JSON payload with per-job circuit breaker (404 / daily 429), 413 short-circuit, and backoff."""
     if disabled_models is not None and model_name in disabled_models:
-        return None, f"{provider_name} model '{model_name}' skipped (circuit-breaker disabled).", True
+        return _PostJsonResult(
+            None,
+            f"{provider_name} model '{model_name}' skipped (circuit-breaker disabled).",
+            True,
+            False,
+        )
 
     last_error = ""
     last_retryable = False
@@ -602,6 +791,17 @@ def _post_json_with_retry(
             response = active_client.post(url, headers=headers, json=payload)
             if response.status_code >= 400:
                 detail = response.text.strip()[:500]
+                if is_payload_too_large_error(response.status_code, detail):
+                    err = (
+                        f"{provider_name} API ({model_name}) returned HTTP "
+                        f"{response.status_code} (payload/TPM limit): {detail[:260]}"
+                    )
+                    logger.warning(
+                        "%s; skipping identical retries so caller can shrink window or switch model.",
+                        err,
+                    )
+                    return _PostJsonResult(None, err, True, True)
+
                 trip_breaker, breaker_reason = is_model_circuit_breaker_trigger(response.status_code, detail)
                 if trip_breaker:
                     err = (
@@ -611,7 +811,7 @@ def _post_json_with_retry(
                     if disabled_models is not None:
                         disabled_models.add(model_name)
                     logger.warning("Circuit breaker disabled %s model '%s': %s", provider_name, model_name, err)
-                    return None, err, True
+                    return _PostJsonResult(None, err, True, False)
 
                 if response.status_code in _RETRYABLE_STATUS_CODES:
                     last_error = (
@@ -628,15 +828,15 @@ def _post_json_with_retry(
                         logger.warning("%s; retrying in %.2fs (%d/%d).", last_error, delay, attempt + 1, max_retries)
                         sleep_fn(delay)
                         continue
-                    return None, last_error, True
+                    return _PostJsonResult(None, last_error, True, False)
 
                 err = f"{provider_name} API ({model_name}) returned HTTP {response.status_code}: {detail[:300]}"
-                return None, err, False
+                return _PostJsonResult(None, err, False, False)
 
             response_data = response.json()
             if not isinstance(response_data, dict):
                 raise ClipSelectionError(f"{provider_name} API response must be a JSON object.")
-            return parse_fn(response_data), None, False
+            return _PostJsonResult(parse_fn(response_data), None, False, False)
         except (httpx.HTTPError, ValueError) as exc:
             last_error = f"{provider_name} clip selection request ({model_name}) failed: {exc}"
             last_retryable = True
@@ -645,9 +845,14 @@ def _post_json_with_retry(
                 logger.warning("%s; retrying in %.2fs (%d/%d).", last_error, delay, attempt + 1, max_retries)
                 sleep_fn(delay)
                 continue
-            return None, last_error, True
+            return _PostJsonResult(None, last_error, True, False)
 
-    return None, last_error or f"{provider_name} request failed for model {model_name}", last_retryable
+    return _PostJsonResult(
+        None,
+        last_error or f"{provider_name} request failed for model {model_name}",
+        last_retryable,
+        False,
+    )
 
 
 def _groq_candidate_models(settings: Settings) -> list[str]:
@@ -712,17 +917,108 @@ def _run_provider_chain(
     max_retries: int,
     retry_delays: tuple[float, ...],
     disabled_models: set[str],
+    split_depth: int = 0,
 ) -> tuple[tuple[dict[str, Any], list[dict[str, Any]]] | None, str | None, list[tuple[str, str]]]:
-    """Try each enabled model for a single provider, honoring disabled_models circuit breaker."""
+    """Try each enabled model for a provider, auto-splitting on Groq TPM/413 and honoring circuit breakers."""
+
+    def _split_and_run_subwindows(
+        reason_label: str,
+    ) -> tuple[tuple[dict[str, Any], list[dict[str, Any]]] | None, str | None, list[tuple[str, str]]] | None:
+        if split_depth >= _MAX_413_SPLIT_DEPTH:
+            return None
+        sub_windows = _split_transcript_window(
+            window_transcript,
+            window_start,
+            window_end,
+            max_duration=max_duration,
+        )
+        if len(sub_windows) < 2:
+            return None
+        logger.warning(
+            "%s window %.0f-%.0fs (%s); splitting into %d smaller sub-windows (depth %d/%d).",
+            provider,
+            window_start,
+            window_end,
+            reason_label,
+            len(sub_windows),
+            split_depth + 1,
+            _MAX_413_SPLIT_DEPTH,
+        )
+        sub_max_clips = max(2, min(max_clips, math.ceil(max_clips / len(sub_windows)) + 1))
+        combined_clips: list[dict[str, Any]] = []
+        sub_failures: list[tuple[str, str]] = []
+        sub_creator: str | None = None
+        sub_game: str | None = None
+        last_used_model: str | None = None
+        sub_successes = 0
+        for sub_s, sub_e, sub_tx in sub_windows:
+            sub_parsed, sub_model, sub_err = _run_provider_chain(
+                provider,
+                sub_tx,
+                metadata,
+                settings,
+                active_client,
+                max_clips=sub_max_clips,
+                min_duration=min_duration,
+                max_duration=max_duration,
+                window_start=sub_s,
+                window_end=sub_e,
+                sleep_fn=sleep_fn,
+                max_retries=max_retries,
+                retry_delays=retry_delays,
+                disabled_models=disabled_models,
+                split_depth=split_depth + 1,
+            )
+            sub_failures.extend(sub_err)
+            if sub_parsed is not None:
+                sub_successes += 1
+                last_used_model = sub_model or last_used_model
+                top_obj, clips_list = sub_parsed
+                sub_creator = sub_creator or _first_non_empty(top_obj.get("creator"))
+                sub_game = sub_game or _first_non_empty(top_obj.get("game"))
+                combined_clips.extend(clips_list)
+
+        if sub_successes > 0:
+            merged_top = {"creator": sub_creator, "game": sub_game, "clips": combined_clips}
+            return (merged_top, combined_clips), last_used_model, sub_failures
+        return None, None, sub_failures
+
     if provider == "groq":
         provider_label = "Groq"
         models = _groq_candidate_models(settings)
+        enabled_models = [m for m in models if m not in disabled_models]
+        if not enabled_models:
+            return (
+                None,
+                None,
+                [(m, f"{provider_label} model '{m}' skipped (circuit-breaker disabled).") for m in models],
+            )
         headers = {
             "Authorization": f"Bearer {settings.GROQ_API_KEY.strip()}",
             "Content-Type": "application/json",
         }
         parse_fn = _parse_groq_chat_json
         shared_gemini_payload: dict[str, Any] | None = None
+
+        max_input_tokens = max(500, int(getattr(settings, "GROQ_MAX_INPUT_TOKENS", 5500)))
+        sample_payload = _build_groq_payload(
+            window_transcript,
+            metadata,
+            max_clips,
+            min_duration,
+            max_duration,
+            enabled_models[0],
+            window_start=window_start,
+            window_end=window_end,
+        )
+        est_tokens = _estimate_prompt_tokens(
+            str(sample_payload["messages"][1]["content"]),
+            str(sample_payload["messages"][0]["content"]),
+        )
+        if est_tokens > max_input_tokens:
+            proactive = _split_and_run_subwindows(f"~{est_tokens} est tokens > {max_input_tokens} budget")
+            if proactive is not None and proactive[0] is not None:
+                return proactive
     else:
         provider_label = "Gemini"
         models = _gemini_candidate_models(settings)
@@ -742,6 +1038,7 @@ def _run_provider_chain(
         )
 
     failures: list[tuple[str, str]] = []
+    split_attempted_on_413 = False
     for idx, model_name in enumerate(models):
         if model_name in disabled_models:
             continue
@@ -763,7 +1060,7 @@ def _run_provider_chain(
             assert shared_gemini_payload is not None
             payload = shared_gemini_payload
 
-        parsed, err_msg, try_next_model = _post_json_with_retry(
+        res = _post_json_with_retry(
             provider_name=provider_label,
             model_name=model_name,
             url=url,
@@ -776,19 +1073,28 @@ def _run_provider_chain(
             retry_delays=retry_delays,
             disabled_models=disabled_models,
         )
-        if parsed is not None:
-            return parsed, model_name, failures
+        if res.parsed is not None:
+            return res.parsed, model_name, failures
 
-        if err_msg:
-            failures.append((model_name, err_msg))
-        if not try_next_model:
+        if res.error:
+            failures.append((model_name, res.error))
+
+        if res.payload_too_large and not split_attempted_on_413:
+            split_attempted_on_413 = True
+            reactive = _split_and_run_subwindows(f"HTTP 413 on {model_name}")
+            if reactive is not None:
+                reactive_parsed, reactive_model, reactive_failures = reactive
+                if reactive_parsed is not None:
+                    return reactive_parsed, reactive_model, failures + reactive_failures
+
+        if not res.try_next_model:
             break
         if idx + 1 < len(models):
             logger.warning(
                 "%s model '%s' failed (%s); switching to next fallback model.",
                 provider_label,
                 model_name,
-                err_msg,
+                res.error,
             )
 
     return None, None, failures

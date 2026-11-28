@@ -1416,3 +1416,239 @@ def test_circuit_breaker_disables_404_and_daily_quota_429_across_windows() -> No
     assert call_counts["openai/gpt-oss-20b"] == 2
     # Zero retry backoff sleeps occurred (only the single 1.5s inter-window pacing delay)
     assert sleeps == [1.5]
+
+
+def test_groq_http_413_splits_oversized_window_and_falls_back_before_gemini() -> None:
+    # Build an 8-segment window (0..400s) large enough that full prompt exceeds mock TPM threshold.
+    segments = [
+        TranscriptSegment(
+            id=i,
+            start=i * 50.0,
+            end=(i + 1) * 50.0,
+            text=f"Segment {i}: crazy high-energy play in ranked match! " * 6,
+        )
+        for i in range(8)
+    ]
+    transcript = TranscriptResult(
+        language="en",
+        duration=400.0,
+        text=" ".join(seg.text for seg in segments),
+        segments=segments,
+    )
+    metadata = {"title": "Marathon Ranked", "uploader": "TenZ", "game": "Valorant"}
+
+    call_log: list[tuple[str, str, int]] = []
+    sleeps: list[float] = []
+
+    def split_handler(request: httpx.Request) -> httpx.Response:
+        if "/models/" in str(request.url):
+            raise AssertionError("Gemini must not be called when Groq split resolves 413 cleanly")
+        body = json.loads(request.read().decode("utf-8"))
+        model = body["model"]
+        user_len = len(body["messages"][1]["content"])
+        call_log.append(("groq", model, user_len))
+        # Reject full prompt on gpt-oss-120b with HTTP 413 TPM exceeded; accept split halves!
+        if model == "openai/gpt-oss-120b" and user_len > 3200:
+            return httpx.Response(
+                413,
+                json={
+                    "error": {
+                        "message": (
+                            "Request too large for model openai/gpt-oss-120b on TPM: "
+                            "Limit 8000, Requested 9432"
+                        ),
+                        "type": "tokens",
+                    }
+                },
+            )
+        seg_start = 0.0 if "[0.00s" in body["messages"][1]["content"] else 200.0
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "clips": [
+                                        {
+                                            "title": f"Clip at {int(seg_start)}",
+                                            "hook": "Look!",
+                                            "start": seg_start,
+                                            "end": seg_start + 50.0,
+                                            "viral_score": 94.0,
+                                            "reason": "Fitted after 413 split",
+                                            "tags": ["valorant"],
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        LLM_PRIMARY_PROVIDER="groq",
+        GROQ_API_KEY="gsk_413_test",
+        GEMINI_API_KEY="gem_unused",
+        GROQ_MAX_INPUT_TOKENS=10000,  # Force reactive 413 instead of proactive pre-split
+        DRY_RUN=False,
+    )
+    with httpx.Client(transport=httpx.MockTransport(split_handler)) as client:
+        clips = select_viral_clips(
+            transcript,
+            metadata,
+            settings,
+            max_clips=4,
+            client=client,
+            sleep_fn=sleeps.append,
+        )
+
+    assert len(clips) == 2
+    # Recursively split until sub-windows fit under the 413 threshold with zero backoff sleeps
+    # and without falling back away from gpt-oss-120b or touching Gemini.
+    assert len(call_log) >= 3
+    assert all(model == "openai/gpt-oss-120b" for _, model, _ in call_log)
+    assert call_log[0][2] > 3200
+    assert any(size <= 3200 for _, _, size in call_log[1:])
+    assert sleeps == []
+
+    # Part 2: When indivisible or model fails 413 unconditionally, switch to smaller Groq fallback BEFORE Gemini.
+    single_seg_tx = TranscriptResult(
+        language="en",
+        duration=60.0,
+        text="Short indivisible clutch moment right here!",
+        segments=[
+            TranscriptSegment(
+                id=0,
+                start=0.0,
+                end=60.0,
+                text="Short indivisible clutch moment right here!",
+            )
+        ],
+    )
+    fb_log: list[tuple[str, str]] = []
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        if "/models/" in str(request.url):
+            fb_log.append(("gemini", "unexpected"))
+            raise AssertionError("Gemini must not be called when Groq fallback model succeeds")
+        body = json.loads(request.read().decode("utf-8"))
+        model = body["model"]
+        fb_log.append(("groq", model))
+        if model == "openai/gpt-oss-120b":
+            return httpx.Response(413, json={"error": "Request too large for TPM Limit 8000"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "clips": [
+                                        {
+                                            "title": "Groq 20B Rescue",
+                                            "hook": "Watch!",
+                                            "start": 0.0,
+                                            "end": 55.0,
+                                            "viral_score": 91.0,
+                                            "reason": "Handled by higher-TPM fallback model",
+                                            "tags": ["valorant"],
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    warnings_fb: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(fallback_handler)) as client:
+        fb_clips = select_viral_clips(
+            single_seg_tx,
+            metadata,
+            settings,
+            max_clips=2,
+            client=client,
+            warnings_out=warnings_fb,
+            sleep_fn=sleeps.append,
+        )
+
+    assert len(fb_clips) == 1
+    assert fb_clips[0].title == "Groq 20B Rescue"
+    assert fb_log == [("groq", "openai/gpt-oss-120b"), ("groq", "openai/gpt-oss-20b")]
+    assert sleeps == []
+    assert warnings_fb and "openai/gpt-oss-20b" in warnings_fb[0]
+
+
+def test_groq_proactive_tpm_budget_presplits_large_window() -> None:
+    segments = [
+        TranscriptSegment(
+            id=i,
+            start=i * 40.0,
+            end=(i + 1) * 40.0,
+            text=f"Segment {i}: crazy loud hype moment with chat going wild! " * 8,
+        )
+        for i in range(6)
+    ]
+    transcript = TranscriptResult(
+        language="en",
+        duration=240.0,
+        text=" ".join(s.text for s in segments),
+        segments=segments,
+    )
+    metadata = {"title": "Hype VOD", "uploader": "Tester", "game": "Valorant"}
+    prompt_sizes: list[int] = []
+
+    def budget_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read().decode("utf-8"))
+        content = body["messages"][1]["content"]
+        prompt_sizes.append(len(content))
+        assert len(content) <= 2500, "Proactive split should prevent sending oversized prompt"
+        first_line = next(line for line in content.splitlines() if line.startswith("["))
+        start_val = float(first_line.split("s", 1)[0].lstrip("["))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "clips": [
+                                        {
+                                            "title": f"Subclip {int(start_val)}",
+                                            "hook": "Go!",
+                                            "start": start_val,
+                                            "end": start_val + 40.0,
+                                            "viral_score": 89.0,
+                                            "reason": "Sized inside TPM budget",
+                                            "tags": ["valorant"],
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        LLM_PRIMARY_PROVIDER="groq",
+        GROQ_API_KEY="gsk_budget",
+        GROQ_MAX_INPUT_TOKENS=500,
+        DRY_RUN=False,
+    )
+    with httpx.Client(transport=httpx.MockTransport(budget_handler)) as client:
+        clips = select_viral_clips(transcript, metadata, settings, max_clips=4, client=client)
+
+    assert len(prompt_sizes) >= 2
+    assert len(clips) >= 2

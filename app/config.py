@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     GROQ_MAX_FILE_BYTES: int = 20 * 1024 * 1024
     GROQ_CHUNK_SECONDS: float = 600.0
     GROQ_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_MAX_INPUT_TOKENS: int = Field(default=5500, ge=500)
     GROQ_FALLBACK_MODELS: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
     )

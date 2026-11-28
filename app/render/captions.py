@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -10,6 +11,26 @@ from app.models import TranscriptSegment, TranscriptWord
 _PLAY_RES_X = 1080
 _PLAY_RES_Y = 1920
 _PUNCTUATION_END_RE = re.compile(r"[.!?,;:]+$")
+_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def make_windows_safe_name(
+    value: str,
+    *,
+    max_len: int = 48,
+    fallback: str = "clip",
+) -> str:
+    """Sanitize a filename/subpath token and bound length so Windows MAX_PATH stays safe."""
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", (value or "").strip()).strip("._-")
+    if not cleaned:
+        cleaned = fallback
+    limit = max(12, int(max_len))
+    if len(cleaned) <= limit:
+        return cleaned
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:8]
+    keep = max(4, limit - len(digest) - 1)
+    prefix = cleaned[:keep].rstrip("._-") or fallback[:keep]
+    return f"{prefix}_{digest}"
 
 
 def escape_ffmpeg_filter_path(path: Path | str) -> str:

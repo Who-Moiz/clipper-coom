@@ -44,6 +44,7 @@ from app.publisher import (
 from app.render import (
     analyze_framing,
     generate_ass_subtitles,
+    make_windows_safe_name,
     render_vertical_clip,
     words_from_segments,
 )
@@ -438,7 +439,7 @@ class PipelineService:
             candidates = [
                 cand.model_copy(
                     update={
-                        "clip_id": f"{job_id}_{cand.clip_id}",
+                        "clip_id": make_windows_safe_name(f"{job_id}_{cand.clip_id}", max_len=48),
                         "creator": cand.creator or ingest_res.creator,
                         "game": cand.game or ingest_res.game,
                     }
@@ -465,88 +466,107 @@ class PipelineService:
             caption_words = transcript.words or words_from_segments(transcript.segments)
             rendered_clips: list[RenderResult] = []
             publish_items: list[PublishItem] = []
+            failed_clip_count = 0
+            last_clip_error: Exception | None = None
             for cand in candidates:
                 raw_section_path = work_dir / f"{cand.clip_id}_raw.mp4"
-                self._append_log(
-                    job_id,
-                    f"Slicing {cand.clip_id} [{cand.start:.2f}s - {cand.end:.2f}s]...",
-                )
-                download_clip_section(
-                    job.source,
-                    cand.start,
-                    cand.end,
-                    raw_section_path,
-                    settings=job_settings,
-                )
-
-                decisions = analyze_framing(raw_section_path, sample_fps=1.0)
-                dominant_mode = _dominant_framing_mode(decisions)
+                output_mp4 = job_settings.OUTPUT_DIR / f"{cand.clip_id}.mp4"
                 ass_path = job_settings.OUTPUT_DIR / f"{cand.clip_id}.ass"
-
-                ass_words = caption_words
-                ass_start = cand.start
-                ass_end = cand.end
-                if used_youtube_subtitles:
-                    align_warnings: list[str] = []
-                    ass_words, ass_start, ass_end, align_source = align_clip_with_groq(
-                        raw_section_path,
-                        work_dir,
-                        job_settings,
-                        fallback_words=caption_words,
-                        clip_start=cand.start,
-                        clip_end=cand.end,
-                        warnings_out=align_warnings,
-                    )
-                    for warn in align_warnings:
-                        self._append_warning(job_id, warn)
+                try:
                     self._append_log(
                         job_id,
-                        f"Pass 2 caption alignment for {cand.clip_id}: {align_source} ({len(ass_words)} words)",
+                        f"Slicing {cand.clip_id} [{cand.start:.2f}s - {cand.end:.2f}s]...",
+                    )
+                    download_clip_section(
+                        job.source,
+                        cand.start,
+                        cand.end,
+                        raw_section_path,
+                        settings=job_settings,
                     )
 
-                generate_ass_subtitles(
-                    ass_words,
-                    ass_start,
-                    ass_end,
-                    ass_path,
-                    framing_mode=dominant_mode,
-                )
+                    decisions = analyze_framing(raw_section_path, sample_fps=1.0)
+                    dominant_mode = _dominant_framing_mode(decisions)
 
-                output_mp4 = job_settings.OUTPUT_DIR / f"{cand.clip_id}.mp4"
-                render_res = render_vertical_clip(
-                    raw_section_path,
-                    output_mp4,
-                    decisions,
-                    ass_path=ass_path,
-                    prefer_qsv=job_settings.PREFER_QSV,
-                    ffmpeg_bin=job_settings.FFMPEG_BIN,
-                    clip_id=cand.clip_id,
-                    target_width=job_settings.TARGET_WIDTH,
-                    target_height=job_settings.TARGET_HEIGHT,
-                )
-                rendered_clips.append(render_res)
-                self._update_job(job_id, rendered_clips=list(rendered_clips))
-                self._append_log(
-                    job_id,
-                    f"Rendered {cand.clip_id}: {render_res.width}x{render_res.height} "
-                    f"({render_res.duration:.2f}s) via {render_res.encoder_used} [{render_res.framing_mode}]",
-                )
+                    ass_words = caption_words
+                    ass_start = cand.start
+                    ass_end = cand.end
+                    if used_youtube_subtitles:
+                        align_warnings: list[str] = []
+                        ass_words, ass_start, ass_end, align_source = align_clip_with_groq(
+                            raw_section_path,
+                            work_dir,
+                            job_settings,
+                            fallback_words=caption_words,
+                            clip_start=cand.start,
+                            clip_end=cand.end,
+                            warnings_out=align_warnings,
+                        )
+                        for warn in align_warnings:
+                            self._append_warning(job_id, warn)
+                        self._append_log(
+                            job_id,
+                            f"Pass 2 caption alignment for {cand.clip_id}: {align_source} ({len(ass_words)} words)",
+                        )
 
-                queued_item = self._enqueue_rendered_clip(
-                    pipeline_job_id=job_id,
-                    candidate=cand,
-                    render_res=render_res,
-                    platforms=target_platforms,
-                    dry_run=job.dry_run,
-                )
-                publish_items.append(queued_item)
-                self._update_job(job_id, publish_jobs=list(publish_items))
-                self._append_log(
-                    job_id,
-                    f"Enqueued {cand.clip_id} immediately ({queued_item.job_id}, dry_run={job.dry_run}).",
-                )
-                if not job.dry_run and not job_settings.DRY_RUN:
-                    self.trigger_publish_scheduler()
+                    generate_ass_subtitles(
+                        ass_words,
+                        ass_start,
+                        ass_end,
+                        ass_path,
+                        framing_mode=dominant_mode,
+                    )
+
+                    render_res = render_vertical_clip(
+                        raw_section_path,
+                        output_mp4,
+                        decisions,
+                        ass_path=ass_path,
+                        prefer_qsv=job_settings.PREFER_QSV,
+                        ffmpeg_bin=job_settings.FFMPEG_BIN,
+                        clip_id=cand.clip_id,
+                        target_width=job_settings.TARGET_WIDTH,
+                        target_height=job_settings.TARGET_HEIGHT,
+                    )
+                    rendered_clips.append(render_res)
+                    self._update_job(job_id, rendered_clips=list(rendered_clips))
+                    self._append_log(
+                        job_id,
+                        f"Rendered {cand.clip_id}: {render_res.width}x{render_res.height} "
+                        f"({render_res.duration:.2f}s) via {render_res.encoder_used} [{render_res.framing_mode}]",
+                    )
+
+                    queued_item = self._enqueue_rendered_clip(
+                        pipeline_job_id=job_id,
+                        candidate=cand,
+                        render_res=render_res,
+                        platforms=target_platforms,
+                        dry_run=job.dry_run,
+                    )
+                    publish_items.append(queued_item)
+                    self._update_job(job_id, publish_jobs=list(publish_items))
+                    self._append_log(
+                        job_id,
+                        f"Enqueued {cand.clip_id} immediately ({queued_item.job_id}, dry_run={job.dry_run}).",
+                    )
+                    if not job.dry_run and not job_settings.DRY_RUN:
+                        self.trigger_publish_scheduler()
+                except Exception as clip_exc:
+                    failed_clip_count += 1
+                    last_clip_error = clip_exc
+                    warn_msg = (
+                        f"Clip {cand.clip_id} [{cand.start:.2f}s - {cand.end:.2f}s] failed and was skipped: "
+                        f"{clip_exc}"
+                    )
+                    logger.warning("Job %s %s", job_id, warn_msg)
+                    self._append_warning(job_id, warn_msg)
+                    self._append_log(job_id, warn_msg)
+                    raw_section_path.unlink(missing_ok=True)
+                    if output_mp4.is_file() and output_mp4.stat().st_size == 0:
+                        output_mp4.unlink(missing_ok=True)
+
+            if not rendered_clips and last_clip_error is not None:
+                raise last_clip_error
 
             # 5. Finalize Publish Queue (idempotent dedupe safety pass across all clips)
             self._append_log(
@@ -554,8 +574,12 @@ class PipelineService:
                 f"Finalizing publish queue for {len(rendered_clips)} clip(s) ({', '.join(target_platforms)})...",
                 stage="queue",
             )
+            rendered_by_clip_id = {render_res.clip_id: render_res for render_res in rendered_clips}
             finalized_items: list[PublishItem] = []
-            for cand, render_res in zip(candidates, rendered_clips, strict=False):
+            for cand in candidates:
+                render_res = rendered_by_clip_id.get(cand.clip_id)
+                if render_res is None:
+                    continue
                 item = self._enqueue_rendered_clip(
                     pipeline_job_id=job_id,
                     candidate=cand,
@@ -565,10 +589,11 @@ class PipelineService:
                 )
                 finalized_items.append(item)
 
+            skip_note = f" ({failed_clip_count} failed/skipped)" if failed_clip_count else ""
             self._update_job(job_id, publish_jobs=finalized_items)
             self._append_log(
                 job_id,
-                f"Pipeline completed: {len(rendered_clips)} clip(s) rendered and queued "
+                f"Pipeline completed: {len(rendered_clips)} clip(s) rendered and queued{skip_note} "
                 f"(dry_run={job.dry_run}).",
                 stage="queue",
                 status="completed",

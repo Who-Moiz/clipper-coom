@@ -146,7 +146,10 @@ def run_subprocess(
     except FileNotFoundError as exc:
         raise error_cls(f"{action} failed: executable '{cmd[0]}' not found.") from exc
     except OSError as exc:
-        raise error_cls(f"{action} failed to launch '{cmd[0]}': {exc}") from exc
+        cmd_len = sum(len(str(arg)) + 1 for arg in cmd)
+        winerr = getattr(exc, "winerror", None)
+        diag = f" (winerror={winerr}, cmd_len={cmd_len})" if winerr else f" (cmd_len={cmd_len})"
+        raise error_cls(f"{action} failed to launch '{cmd[0]}'{diag}: {exc}") from exc
 
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()

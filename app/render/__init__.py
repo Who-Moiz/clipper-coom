@@ -4,6 +4,7 @@ from app.render.captions import (
     escape_ffmpeg_filter_path,
     format_ffmpeg_ass_filter,
     generate_ass_subtitles,
+    make_windows_safe_name,
     words_from_segments,
 )
 from app.render.framing import analyze_framing
@@ -20,6 +21,7 @@ __all__ = [
     "extract_preview_frames",
     "format_ffmpeg_ass_filter",
     "generate_ass_subtitles",
+    "make_windows_safe_name",
     "probe_media_info",
     "probe_qsv_support",
     "render_vertical_clip",

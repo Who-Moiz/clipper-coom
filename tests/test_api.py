@@ -14,6 +14,7 @@ from app.models import (
     FramingBox,
     FramingDecision,
     PipelineJobStatus,
+    PipelineRequest,
     RenderResult,
     TranscriptResult,
     TranscriptSegment,
@@ -1114,8 +1115,6 @@ def test_immediate_per_clip_enqueue_and_scheduler_trigger_without_step5_duplicat
     monkeypatch.setattr("app.service.generate_ass_subtitles", fake_ass)
     monkeypatch.setattr("app.service.render_vertical_clip", fake_render)
 
-    from app.models import PipelineRequest
-
     job = svc.create_job(PipelineRequest(source="vod.mp4", max_clips=2, dry_run=False, prefer_qsv=False))
     completed = svc.run_job(job.job_id)
 
@@ -1321,3 +1320,92 @@ def test_daily_cap_queue_state_and_best_times_endpoint(tmp_path: Path, monkeypat
         assert winning_hour in active_data["top_hours"]
         assert losing_hour not in active_data["top_hours"]
         assert len(active_data["hourly_breakdown"]) == 24
+
+
+def test_single_clip_render_failure_does_not_abort_remaining_clips(tmp_path: Path, monkeypatch) -> None:
+    from app.service import PipelineService
+
+    settings = _make_settings(tmp_path).model_copy(update={"DRY_RUN": True, "PREFER_QSV": False})
+    svc = PipelineService(settings)
+
+    tx = TranscriptResult(
+        language="en",
+        duration=220.0,
+        text="One Two Three",
+        segments=[TranscriptSegment(id=0, start=0.0, end=200.0, text="One Two Three")],
+        words=[
+            TranscriptWord(word="One", start=1.0, end=2.0),
+            TranscriptWord(word="Two", start=65.0, end=66.0),
+            TranscriptWord(word="Three", start=130.0, end=131.0),
+        ],
+    )
+
+    def fake_ingest(source: str, work_dir: Path, *, settings=None) -> AudioIngestResult:
+        audio = work_dir / "ingest_audio.mp3"
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"ID3")
+        return AudioIngestResult(source=source, is_remote=False, audio_path=audio, duration=220.0, title="VOD")
+
+    def fake_select(transcript, metadata, cfg, max_clips=None, *, warnings_out=None):
+        return [
+            ClipCandidate(
+                clip_id=f"clip_0{i}",
+                title=f"Clip {i}",
+                hook=f"Hook {i}",
+                start=(i - 1) * 60.0,
+                end=(i - 1) * 60.0 + 45.0,
+                duration=45.0,
+                viral_score=95.0 - i,
+                reason="Peak",
+            )
+            for i in (1, 2, 3)
+        ]
+
+    def fake_download(source, start, end, output_path: Path, *, settings=None) -> Path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"raw")
+        return output_path
+
+    def fake_framing(video_path: Path, sample_fps: float = 1.0):
+        return [FramingDecision(start=0.0, end=45.0, mode="full_screen")]
+
+    def fake_ass(words, clip_start, clip_end, output_ass_path: Path, framing_mode="full_screen") -> Path:
+        output_ass_path.parent.mkdir(parents=True, exist_ok=True)
+        output_ass_path.write_text("[Script Info]\n", encoding="utf-8")
+        return output_ass_path
+
+    def fake_render(input_path, output_path: Path, framing_decisions, ass_path=None, **kwargs) -> RenderResult:
+        clip_id = str(kwargs.get("clip_id") or output_path.stem)
+        if clip_id.endswith("_clip_02"):
+            raise OSError(206, "The filename or extension is too long")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"mp4")
+        return RenderResult(
+            clip_id=clip_id,
+            output_path=str(output_path),
+            ass_path=str(ass_path) if ass_path else None,
+            width=1080,
+            height=1920,
+            duration=45.0,
+            encoder_used="libx264",
+            framing_mode="full_screen",
+            preview_frames=[],
+        )
+
+    monkeypatch.setattr("app.service.ingest_audio", fake_ingest)
+    monkeypatch.setattr("app.service.transcribe_audio", lambda *a, **kw: tx)
+    monkeypatch.setattr("app.service.select_viral_clips", fake_select)
+    monkeypatch.setattr("app.service.download_clip_section", fake_download)
+    monkeypatch.setattr("app.service.analyze_framing", fake_framing)
+    monkeypatch.setattr("app.service.generate_ass_subtitles", fake_ass)
+    monkeypatch.setattr("app.service.render_vertical_clip", fake_render)
+
+    job = svc.create_job(PipelineRequest(source="vod.mp4", max_clips=3, dry_run=True, prefer_qsv=False))
+    completed = svc.run_job(job.job_id)
+
+    assert completed.status == "completed"
+    assert [r.clip_id for r in completed.rendered_clips] == [f"{job.job_id}_clip_01", f"{job.job_id}_clip_03"]
+    # Step 5 must pair candidate metadata by clip_id cleanly (clip_03 keeps Title "Clip 3", not "Clip 2")!
+    assert [p.clip_id for p in completed.publish_jobs] == [f"{job.job_id}_clip_01", f"{job.job_id}_clip_03"]
+    assert [p.title for p in completed.publish_jobs] == ["Clip 1", "Clip 3"]
+    assert any("clip_02" in w and "skipped" in w for w in completed.warnings)

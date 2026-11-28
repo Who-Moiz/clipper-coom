@@ -4,16 +4,98 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from app.models import FramingBox, FramingDecision, RenderResult
-from app.render.captions import format_ffmpeg_ass_filter
+from app.render.captions import format_ffmpeg_ass_filter, make_windows_safe_name
 
 logger = logging.getLogger(__name__)
 
 _QSV_PROBE_CACHE: dict[tuple[str, int], bool] = {}
+_FILTER_SCRIPT_FLAG_CACHE: dict[tuple[str, int], str | None] = {}
+_MAX_DIRECT_ASS_PATH_CHARS = 180
+_MAX_INLINE_FILTER_CHARS = 8000
+
+
+def _run_subprocess_safe(
+    cmd: list[str],
+    *,
+    timeout: int = 300,
+) -> subprocess.CompletedProcess[str]:
+    """Run FFmpeg/FFprobe safely, catching OSError (including WinError 206) and timeouts."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        cmd_len = sum(len(part) + 1 for part in cmd)
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="",
+            stderr=f"Subprocess timed out after {timeout}s (cmd_len={cmd_len}): {exc}",
+        )
+    except OSError as exc:
+        cmd_len = sum(len(part) + 1 for part in cmd)
+        winerr = getattr(exc, "winerror", None)
+        extra = f" [winerror={winerr}, cmd_len={cmd_len}]" if winerr else f" [cmd_len={cmd_len}]"
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"{exc}{extra}")
+
+
+def _stage_short_ass_copy(ass_path: Path, stage_dir: Path) -> Path:
+    """Stage a concise temporary copy of ASS subtitles if the resolved path is long on Windows."""
+    resolved = ass_path.resolve()
+    if len(str(resolved)) <= _MAX_DIRECT_ASS_PATH_CHARS:
+        return ass_path
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    short_copy = stage_dir / f"sub_{uuid4().hex[:8]}.ass"
+    shutil.copy2(resolved, short_copy)
+    return short_copy
+
+
+def _probe_filter_script_flag(ffmpeg_bin: str) -> str | None:
+    """Detect whether FFmpeg supports `-/filter_complex` (FFmpeg 7+) or `-filter_complex_script`."""
+    cache_key = (ffmpeg_bin, id(subprocess.run))
+    if cache_key in _FILTER_SCRIPT_FLAG_CACHE:
+        return _FILTER_SCRIPT_FLAG_CACHE[cache_key]
+
+    detected: str | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="cc_probe_") as tmp_dir:
+            probe_script = Path(tmp_dir) / "probe.ffscript"
+            probe_script.write_text("[0:v]null[vout]", encoding="utf-8")
+            for flag in ("-/filter_complex", "-filter_complex_script"):
+                proc = _run_subprocess_safe(
+                    [
+                        ffmpeg_bin,
+                        "-hide_banner",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=black:s=16x16:d=0.05",
+                        flag,
+                        str(probe_script),
+                        "-map",
+                        "[vout]",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    timeout=10,
+                )
+                if proc.returncode == 0:
+                    detected = flag
+                    break
+    except OSError as exc:
+        logger.debug("Filter script probe failed (%s): %s", ffmpeg_bin, exc)
+        detected = None
+
+    _FILTER_SCRIPT_FLAG_CACHE[cache_key] = detected
+    logger.debug("FFmpeg filter script flag (%s): %s", ffmpeg_bin, detected)
+    return detected
 
 
 def _derive_ffprobe_bin(ffmpeg_bin: str) -> str:
@@ -44,7 +126,7 @@ def probe_media_info(video_path: Path | str, ffprobe_bin: str = "ffprobe") -> di
         "json",
         str(path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
+    proc = _run_subprocess_safe(cmd, timeout=30)
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed for {path}: {proc.stderr.strip()}")
 
@@ -366,17 +448,6 @@ def render_vertical_clip(
     full_dur = sum(max(0.0, d.end - d.start) for d in decisions if d.mode == "full_screen")
     dominant_mode = "split_screen" if split_dur >= full_dur and split_dur > 0 else "full_screen"
 
-    filter_complex = _build_filter_complex(
-        decisions=decisions,
-        in_w=in_w,
-        in_h=in_h,
-        target_w=target_width,
-        target_h=target_height,
-        ass_path=resolved_ass,
-        has_audio=has_audio,
-        total_duration=total_duration,
-    )
-
     encoder_candidates: list[tuple[str, list[str]]] = []
     if prefer_qsv and probe_qsv_support(ffmpeg_bin):
         encoder_candidates.append(
@@ -388,49 +459,82 @@ def render_vertical_clip(
 
     encoder_used = ""
     last_error = ""
-    for enc_name, enc_flags in encoder_candidates:
-        cmd = [ffmpeg_bin, "-y", "-hide_banner", "-i", str(in_path)]
-        if not has_audio:
-            cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
-        cmd.extend(
-            [
-                "-filter_complex",
-                filter_complex,
-                "-map",
-                "[vout]",
-                "-map",
-                "[aout]",
-                *enc_flags,
-                "-fps_mode",
-                "cfr",
-                "-c:a",
-                "aac",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-b:a",
-                "192k",
-                "-shortest",
-                "-movflags",
-                "+faststart",
-                str(out_path),
-            ]
+    with tempfile.TemporaryDirectory(prefix="cc_ff_") as ff_tmp_dir:
+        tmp_stage = Path(ff_tmp_dir)
+        eff_ass_path: Path | None = None
+        if resolved_ass is not None:
+            eff_ass_path = _stage_short_ass_copy(resolved_ass, tmp_stage)
+
+        filter_complex = _build_filter_complex(
+            decisions=decisions,
+            in_w=in_w,
+            in_h=in_h,
+            target_w=target_width,
+            target_h=target_height,
+            ass_path=eff_ass_path,
+            has_audio=has_audio,
+            total_duration=total_duration,
         )
+        # Use FFmpeg's script-file option (`-/filter_complex` on FFmpeg 7+ or legacy
+        # `-filter_complex_script`) so large filtergraphs never exceed Windows' 32k CLI limit.
+        script_flag = _probe_filter_script_flag(ffmpeg_bin)
+        filter_args: list[str]
+        if script_flag is not None:
+            filter_script_path = tmp_stage / f"fg_{uuid4().hex[:8]}.ffscript"
+            filter_script_path.write_text(filter_complex, encoding="utf-8")
+            filter_args = [script_flag, str(filter_script_path)]
+        else:
+            if len(filter_complex) > _MAX_INLINE_FILTER_CHARS:
+                logger.warning(
+                    "FFmpeg (%s) supports neither -/filter_complex nor -filter_complex_script; "
+                    "falling back to inline filtergraph (%d chars).",
+                    ffmpeg_bin,
+                    len(filter_complex),
+                )
+            filter_args = ["-filter_complex", filter_complex]
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)
-        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
-            encoder_used = enc_name
-            break
+        for enc_name, enc_flags in encoder_candidates:
+            cmd = [ffmpeg_bin, "-y", "-hide_banner", "-i", str(in_path)]
+            if not has_audio:
+                cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+            cmd.extend(
+                [
+                    *filter_args,
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "[aout]",
+                    *enc_flags,
+                    "-fps_mode",
+                    "cfr",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-b:a",
+                    "192k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+            )
 
-        last_error = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        logger.warning("Render attempt with %s failed; %s", enc_name, last_error[-400:])
+            proc = _run_subprocess_safe(cmd, timeout=300)
+            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                encoder_used = enc_name
+                break
+
+            last_error = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+            logger.warning("Render attempt with %s failed; %s", enc_name, last_error[-400:])
 
     if not encoder_used:
         raise RuntimeError(f"FFmpeg render failed for {in_path}: {last_error[-800:]}")
 
     out_info = probe_media_info(out_path, ffprobe_bin=ffprobe_bin)
-    resolved_clip_id = clip_id or out_path.stem
+    resolved_clip_id = make_windows_safe_name(clip_id or out_path.stem, max_len=48)
 
     preview_paths: list[Path] = []
     if extract_previews:
@@ -447,7 +551,7 @@ def render_vertical_clip(
         )
 
     return RenderResult(
-        clip_id=resolved_clip_id,
+        clip_id=clip_id or out_path.stem,
         output_path=str(out_path),
         ass_path=str(resolved_ass) if resolved_ass is not None else None,
         width=int(out_info["width"] or target_width),
@@ -486,9 +590,10 @@ def extract_preview_frames(
         step = (high - low) / float(count - 1)
         timestamps = [low + i * step for i in range(count)]
 
+    preview_stem = make_windows_safe_name(in_path.stem, max_len=36)
     extracted: list[Path] = []
     for idx, ts in enumerate(timestamps, start=1):
-        frame_path = target_dir / f"{in_path.stem}_preview_{idx}.png"
+        frame_path = target_dir / f"{preview_stem}_preview_{idx}.png"
         for seek_ts in (ts, 0.0):
             cmd = [
                 ffmpeg_bin,
@@ -502,7 +607,7 @@ def extract_preview_frames(
                 "1",
                 str(frame_path),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
+            proc = _run_subprocess_safe(cmd, timeout=30)
             if proc.returncode == 0 and frame_path.is_file() and frame_path.stat().st_size > 0:
                 extracted.append(frame_path)
                 break

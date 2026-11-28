@@ -23,7 +23,7 @@ from app.models import (
     SourceQueueItem,
     SourceQueueSubmitRequest,
 )
-from app.render import probe_qsv_support
+from app.render import make_windows_safe_name, probe_qsv_support
 from app.service import PipelineService
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -135,7 +135,9 @@ def create_app(
         upload_dir = svc.settings.TEMP_DIR / "uploads"
         upload_dir.mkdir(parents=True, exist_ok=True)
         raw_name = Path(file.filename or "upload.mp4").name
-        safe_name = "".join(ch for ch in raw_name if ch.isalnum() or ch in "._-") or "upload.mp4"
+        suffix = Path(raw_name).suffix[:12]
+        safe_stem = make_windows_safe_name(Path(raw_name).stem, max_len=48, fallback="upload")
+        safe_name = f"{safe_stem}{suffix or '.mp4'}"
         dest = upload_dir / f"{uuid4().hex[:8]}_{safe_name}"
 
         size_bytes = 0
