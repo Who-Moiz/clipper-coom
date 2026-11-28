@@ -179,6 +179,7 @@ class PublisherState(BaseModel):
     published_today: int = 0
     publish_max_per_day: int = 14
     daily_cap_reached: bool = False
+    daily_cap_override_date: str | None = None
     updated_at: str = ""
 
 

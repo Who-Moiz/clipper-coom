@@ -25,7 +25,7 @@ from app.publisher import (
     find_next_optimal_slot,
     process_queue_batch,
 )
-from app.service import PipelineService
+from app.service import PipelineService, PublishForceError
 
 
 def _create_dummy_video(path: Path, content: bytes = b"fake-mp4-data") -> Path:
@@ -1938,3 +1938,303 @@ def test_cross_platform_peak_hour_optimizer_and_smart_nudging(tmp_path: Path) ->
     # active["top_hours"] == [20], so 18:00 UTC nudges forward to 20:09 UTC.
     assert next_c2 is not None
     assert next_c2.next_attempt_at == datetime(2026, 3, 5, 20, 9, 0, tzinfo=timezone.utc).isoformat()
+
+
+def test_force_publish_next_bypasses_cap_resets_drip_and_reverts_tomorrow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=True,
+        PUBLISH_MAX_PER_DAY=14,
+        PUBLISH_MIN_DELAY_MINUTES=90,
+        PUBLISH_MAX_DELAY_MINUTES=140,
+        FORCE_PUBLISH_MIN_DELAY_MINUTES=30,
+        FORCE_PUBLISH_MAX_DELAY_MINUTES=120,
+        SMART_SCHEDULER_ENABLED=True,
+        ZERNIO_API_KEY="z1",
+        ZERNIO_API_KEY_2="z2",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    t_seed = datetime(2026, 3, 10, 8, 0, 0, tzinfo=timezone.utc)
+    for idx in range(1, 15):
+        seeded = service.queue.enqueue(
+            clip_id=f"fcap-{idx:02d}",
+            video_path=str(_create_dummy_video(settings.OUTPUT_DIR / f"fc_{idx:02d}.mp4")),
+            caption=f"Seed {idx}",
+            platforms=DEFAULT_PUBLISH_PLATFORMS,
+            dry_run=False,
+        )
+        service.queue.mark_succeeded(
+            seeded.job_id,
+            external_post_id=f"fc_ext_{idx}",
+            dry_run=False,
+            now=t_seed + timedelta(minutes=idx * 5),
+        )
+
+    v15 = _create_dummy_video(settings.OUTPUT_DIR / "fc_15.mp4")
+    v16 = _create_dummy_video(settings.OUTPUT_DIR / "fc_16.mp4")
+    v17 = _create_dummy_video(settings.OUTPUT_DIR / "fc_17.mp4")
+    service.queue.enqueue(
+        clip_id="fcap-15", video_path=str(v15), caption="15", platforms=DEFAULT_PUBLISH_PLATFORMS, dry_run=False
+    )
+    c16 = service.queue.enqueue(
+        clip_id="fcap-16", video_path=str(v16), caption="16", platforms=DEFAULT_PUBLISH_PLATFORMS, dry_run=False
+    )
+    c17 = service.queue.enqueue(
+        clip_id="fcap-17", video_path=str(v17), caption="17", platforms=DEFAULT_PUBLISH_PLATFORMS, dry_run=False
+    )
+
+    published_order: list[str] = []
+
+    class _AllOkPub:
+        def __init__(self, *a, **kw) -> None:
+            self.settings = kw.get("settings", settings)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            return None
+
+        def publish(self, item):
+            published_order.append(item.clip_id)
+            return {
+                "dry_run": False,
+                "external_post_id": f"ext_{item.clip_id}",
+                "platforms": DEFAULT_PUBLISH_PLATFORMS,
+                "succeeded_platforms": DEFAULT_PUBLISH_PLATFORMS,
+                "failed_platforms": [],
+                "partial": False,
+                "all_failed": False,
+                "platform_results": {
+                    p: {"provider": "zernio", "status": "published", "post_id": f"{p}_{item.clip_id}"}
+                    for p in DEFAULT_PUBLISH_PLATFORMS
+                },
+            }
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _AllOkPub)
+
+    # Hour 16 UTC is off-peak in DEFAULT_OPTIMAL_HOURS ([11..15, 18..23]).
+    t0 = datetime(2026, 3, 10, 16, 30, 0, tzinfo=timezone.utc)
+    blocked, _ = service.process_queue(
+        dry_run=False,
+        now=t0,
+        jitter_fn=lambda lo, hi: 10,
+        local_tz=timezone.utc,
+    )
+    assert blocked == []
+    assert service.get_publisher_state(now=t0, local_tz=timezone.utc).daily_cap_reached is True
+
+    observed_bounds: list[tuple[int, int]] = []
+
+    def _force_delay(lo: int, hi: int) -> int:
+        observed_bounds.append((lo, hi))
+        return 45 * 60
+
+    # Force publish c15 immediately despite cap=14 and tomorrow cap schedule; resets timer to 45m (off-peak 17:15).
+    forced, eff_dry, st1 = service.force_publish_next(
+        dry_run=False,
+        now=t0,
+        delay_fn=_force_delay,
+        local_tz=timezone.utc,
+    )
+    assert eff_dry is False
+    assert [x.clip_id for x in forced] == ["fcap-15"]
+    assert forced[0].status == "published"
+    assert not v15.exists()
+    assert observed_bounds == [(30 * 60, 120 * 60)]
+    assert st1.daily_cap_override_date == "2026-03-10"
+    assert st1.daily_cap_reached is False
+    assert st1.published_today == 15
+    expected_next_16 = t0 + timedelta(minutes=45)
+    assert st1.next_scheduled_at == expected_next_16.isoformat()
+
+    # Premature tick does not fire c16 before 45m elapse.
+    early, _ = service.process_queue(dry_run=False, now=t0 + timedelta(minutes=30), local_tz=timezone.utc)
+    assert early == []
+
+    # Once 45m elapse, automatic drip publishes c16 without cap block and uses 30-120m window for today.
+    def _second_today_delay(lo: int, hi: int) -> int:
+        observed_bounds.append((lo, hi))
+        return 60 * 60
+
+    auto_16, _ = service.process_queue(
+        dry_run=False,
+        now=expected_next_16,
+        delay_fn=_second_today_delay,
+        local_tz=timezone.utc,
+    )
+    assert [x.job_id for x in auto_16] == [c16.job_id]
+    assert auto_16[0].status == "published"
+    assert not v16.exists()
+    assert observed_bounds == [(30 * 60, 120 * 60), (30 * 60, 120 * 60)]
+    st2 = service.get_publisher_state(now=expected_next_16, local_tz=timezone.utc)
+    assert st2.published_today == 16
+    assert st2.daily_cap_reached is False
+    assert st2.next_scheduled_at == (expected_next_16 + timedelta(minutes=60)).isoformat()
+
+    # Next calendar day: override auto-resets, reverting to 90-140m + smart nudging.
+    tomorrow_dt = datetime(2026, 3, 11, 20, 0, 0, tzinfo=timezone.utc)
+    c18 = service.queue.enqueue(
+        clip_id="fcap-18",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "fc_18.mp4")),
+        caption="18",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+
+    def _tomorrow_delay(lo: int, hi: int) -> int:
+        observed_bounds.append((lo, hi))
+        return lo
+
+    tomorrow_res, _ = service.process_queue(
+        dry_run=False,
+        now=tomorrow_dt,
+        delay_fn=_tomorrow_delay,
+        jitter_fn=lambda lo, hi: 5,
+        local_tz=timezone.utc,
+    )
+    assert [x.job_id for x in tomorrow_res] == [c17.job_id]
+    assert observed_bounds[-1] == (90 * 60, 140 * 60)
+    assert c18.job_id and published_order == ["fcap-15", "fcap-16", "fcap-17"]
+
+
+def test_force_publish_next_preserves_clip_and_pauses_on_platform_quota(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=True,
+        PUBLISH_MAX_PER_DAY=14,
+        FORCE_PUBLISH_MIN_DELAY_MINUTES=30,
+        FORCE_PUBLISH_MAX_DELAY_MINUTES=120,
+        ZERNIO_API_KEY="z_primary_key",
+        ZERNIO_API_KEY_2="z_secondary_key",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        ZERNIO_TIKTOK_ID="acc_tt",
+        ZERNIO_INSTAGRAM_ID="acc_ig",
+        ZERNIO_YOUTUBE_ID="acc_yt",
+        ZERNIO_FACEBOOK_ID="acc_fb",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    base_day = datetime(2026, 3, 15, 9, 0, 0, tzinfo=timezone.utc)
+    for idx in range(1, 15):
+        seeded = service.queue.enqueue(
+            clip_id=f"fq-{idx:02d}",
+            video_path=str(_create_dummy_video(settings.OUTPUT_DIR / f"fq_{idx:02d}.mp4")),
+            caption=f"Seed {idx}",
+            platforms=DEFAULT_PUBLISH_PLATFORMS,
+            dry_run=False,
+        )
+        service.queue.mark_succeeded(
+            seeded.job_id,
+            external_post_id=f"fq_ext_{idx}",
+            dry_run=False,
+            now=base_day + timedelta(minutes=idx),
+        )
+
+    v15 = _create_dummy_video(settings.OUTPUT_DIR / "fq_15.mp4")
+    v16 = _create_dummy_video(settings.OUTPUT_DIR / "fq_16.mp4")
+    c15 = service.queue.enqueue(
+        clip_id="fq-15", video_path=str(v15), caption="15", platforms=DEFAULT_PUBLISH_PLATFORMS, dry_run=False
+    )
+    c16 = service.queue.enqueue(
+        clip_id="fq-16", video_path=str(v16), caption="16", platforms=DEFAULT_PUBLISH_PLATFORMS, dry_run=False
+    )
+
+    flags = {"primary_429": True, "z1_posts": 0, "z2_posts": 0}
+
+    def _pri_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200,
+                json={"uploadUrl": "https://r2.pri/up", "publicUrl": "https://cdn.zernio.com/pri.mp4"},
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if str(request.url).endswith("/posts"):
+            flags["z1_posts"] += 1
+            if flags["primary_429"]:
+                return httpx.Response(429, json={"error": "Daily platform quota exceeded"})
+            return httpx.Response(201, json={"post": {"_id": "z1_ok", "platforms": []}})
+        return httpx.Response(404)
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200,
+                json={"uploadUrl": "https://r2.sec/up", "publicUrl": "https://cdn.zernio.com/sec.mp4"},
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if str(request.url).endswith("/posts"):
+            flags["z2_posts"] += 1
+            return httpx.Response(201, json={"post": {"_id": "z2_ok", "platforms": []}})
+        return httpx.Response(404)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_pri_handler)) as z1_http,
+        httpx.Client(transport=httpx.MockTransport(_sec_handler)) as z2_http,
+    ):
+        pub = MultiPlatformPublisher(
+            settings=settings,
+            zernio_client=ZernioClient(
+                settings=settings,
+                client=z1_http,
+                api_key=settings.ZERNIO_API_KEY,
+                provider_label="zernio",
+            ),
+            zernio_secondary_client=ZernioClient(
+                settings=settings,
+                client=z2_http,
+                api_key=settings.ZERNIO_API_KEY_2,
+                provider_label="zernio_2",
+            ),
+        )
+        monkeypatch.setattr("app.service.MultiPlatformPublisher", lambda *a, **kw: pub)
+
+        t_now = datetime(2026, 3, 15, 16, 0, 0, tzinfo=timezone.utc)
+        res, _, st = service.force_publish_next(dry_run=False, now=t_now, local_tz=timezone.utc)
+        assert len(res) == 1
+        assert res[0].job_id == c15.job_id
+        assert res[0].status == "partial"
+        assert res[0].platform_results["youtube"]["status"] == "published"
+        assert res[0].platform_results["facebook"]["status"] == "published"
+        assert res[0].platform_results["tiktok"]["status"] == "failed"
+        assert st.publish_paused is True
+        assert v15.is_file(), "Clip 15 MP4 must stay intact when platform stops forced publish"
+        assert service.queue.get(c16.job_id).status == "pending"  # type: ignore[union-attr]
+        assert v16.is_file()
+
+        # Subsequent forced publish is refused cleanly until resumed.
+        with pytest.raises(PublishForceError):
+            service.force_publish_next(dry_run=False, now=t_now + timedelta(minutes=5), local_tz=timezone.utc)
+
+        # Resume and finish c15 cleanly without re-posting already-succeeded youtube/facebook.
+        flags["primary_429"] = False
+        service.resume_publishing()
+        res_retry, _ = service.process_queue(
+            dry_run=False,
+            now=t_now + timedelta(minutes=10),
+            delay_fn=lambda lo, hi: lo,
+            local_tz=timezone.utc,
+        )
+        assert len(res_retry) == 1
+        assert res_retry[0].job_id == c15.job_id
+        assert res_retry[0].status == "published"
+        assert flags["z2_posts"] == 1
+        assert flags["z1_posts"] == 2
+        assert not v15.exists()

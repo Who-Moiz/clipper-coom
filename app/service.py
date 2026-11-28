@@ -58,6 +58,14 @@ def _utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class PublishForceError(RuntimeError):
+    """Raised when a manual force-publish request cannot run (paused or empty queue)."""
+
+    def __init__(self, message: str, *, status_code: int = 409) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def _dominant_framing_mode(decisions: list[Any]) -> str:
     split_dur = sum(max(0.0, d.end - d.start) for d in decisions if d.mode == "split_screen")
     full_dur = sum(max(0.0, d.end - d.start) for d in decisions if d.mode == "full_screen")
@@ -767,9 +775,18 @@ class PipelineService:
             local_tz=local_tz,
         )
 
-    def resume_publishing(self) -> PublisherState:
+    def resume_publishing(
+        self,
+        *,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> PublisherState:
         """Clear persistent quota pause state so publishing can continue."""
-        state = self.queue.resume_publishing(max_per_day=self.settings.PUBLISH_MAX_PER_DAY)
+        state = self.queue.resume_publishing(
+            now=now,
+            max_per_day=self.settings.PUBLISH_MAX_PER_DAY,
+            local_tz=local_tz,
+        )
         logger.info("Publishing resumed manually; quota pause cleared.")
         return state
 
@@ -941,6 +958,8 @@ class PipelineService:
                     max_items=min(1, max(0, max_items)) if max_items > 0 else 0,
                     min_delay_minutes=effective_settings.PUBLISH_MIN_DELAY_MINUTES,
                     max_delay_minutes=effective_settings.PUBLISH_MAX_DELAY_MINUTES,
+                    force_min_delay_minutes=effective_settings.FORCE_PUBLISH_MIN_DELAY_MINUTES,
+                    force_max_delay_minutes=effective_settings.FORCE_PUBLISH_MAX_DELAY_MINUTES,
                     max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
                     smart_scheduler_enabled=effective_settings.SMART_SCHEDULER_ENABLED,
                     optimal_hours=optimal_hours,
@@ -951,6 +970,76 @@ class PipelineService:
                     on_item_processed=lambda item: self._cleanup_published_video(item, effective_settings),
                 )
         return processed, effective_dry_run
+
+    def force_publish_next(
+        self,
+        dry_run: bool | None = None,
+        *,
+        now: datetime | None = None,
+        delay_fn: Any = None,
+        jitter_fn: Any = None,
+        local_tz: tzinfo | None = None,
+    ) -> tuple[list[PublishItem], bool, PublisherState]:
+        """Bypass daily cap & drip timers today to immediately publish one clip 1-by-1 and reset timer."""
+        effective_dry_run = self.settings.DRY_RUN if dry_run is None else dry_run
+        effective_settings = self.settings.model_copy(update={"DRY_RUN": effective_dry_run})
+        current_now = now if now is not None else datetime.now(timezone.utc)
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+
+        optimal_hours = self._resolve_scheduler_optimal_hours(local_tz=tz)
+        with self._publish_lock:
+            pre_state = self.queue.get_publisher_state(
+                max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
+                now=current_now,
+                local_tz=tz,
+            )
+            if pre_state.publish_paused:
+                reason = pre_state.pause_reason or "Publishing is paused due to platform quota limit."
+                raise PublishForceError(
+                    f"Cannot force publish while publishing is paused ({reason}). Resume publishing first.",
+                    status_code=409,
+                )
+            if not self.queue.has_actionable_items():
+                raise PublishForceError(
+                    "No pending, retryable, or partial clips in the publish queue.",
+                    status_code=409,
+                )
+
+            today_local_str = current_now.astimezone(tz).date().isoformat()
+            self.queue.set_daily_cap_override(
+                today_local_str,
+                now=current_now,
+                local_tz=tz,
+                max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
+            )
+
+            with MultiPlatformPublisher(settings=effective_settings) as publisher:
+                processed = process_queue_batch(
+                    self.queue,
+                    publisher,
+                    max_items=1,
+                    min_delay_minutes=effective_settings.PUBLISH_MIN_DELAY_MINUTES,
+                    max_delay_minutes=effective_settings.PUBLISH_MAX_DELAY_MINUTES,
+                    force_min_delay_minutes=effective_settings.FORCE_PUBLISH_MIN_DELAY_MINUTES,
+                    force_max_delay_minutes=effective_settings.FORCE_PUBLISH_MAX_DELAY_MINUTES,
+                    max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
+                    smart_scheduler_enabled=effective_settings.SMART_SCHEDULER_ENABLED,
+                    optimal_hours=optimal_hours,
+                    force=True,
+                    now=current_now,
+                    delay_fn=delay_fn,
+                    jitter_fn=jitter_fn,
+                    local_tz=tz,
+                    on_item_processed=lambda item: self._cleanup_published_video(item, effective_settings),
+                )
+            updated_state = self.queue.get_publisher_state(
+                max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
+                now=current_now,
+                local_tz=tz,
+            )
+        return processed, effective_dry_run, updated_state
 
     def retry_queue_item(self, job_id: str) -> PublishItem | None:
         """Reset a publish queue item for immediate retry."""

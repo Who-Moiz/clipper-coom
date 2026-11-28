@@ -11,6 +11,7 @@ const state = {
   config: null,
   jobs: [],
   sourceQueue: [],
+  queueItems: [],
   publisherState: null,
   analyticsData: null,
   bestTimesData: null,
@@ -74,6 +75,7 @@ const el = {
   queueCount: document.getElementById("queue-count"),
   queueFeedback: document.getElementById("queue-feedback"),
   processQueueBtn: document.getElementById("process-queue-btn"),
+  forcePublishBtn: document.getElementById("force-publish-btn"),
   refreshQueueBtn: document.getElementById("refresh-queue-btn"),
   includeDryRunToggle: document.getElementById("include-dry-run-toggle"),
   publishedCount: document.getElementById("published-count"),
@@ -210,6 +212,15 @@ function formatScheduledTimeLabel(isoStr) {
   return `${dt.toLocaleDateString([], { month: "short", day: "numeric" })} ${timeStr}`;
 }
 
+function updateForcePublishButton() {
+  if (!el.forcePublishBtn) return;
+  const paused = Boolean(state.publisherState && state.publisherState.publish_paused);
+  const hasActionable = (state.queueItems || []).some(
+    (item) => item.status === "pending" || item.status === "retry" || item.status === "partial",
+  );
+  el.forcePublishBtn.disabled = paused || !hasActionable;
+}
+
 function renderPublisherState() {
   const pState = state.publisherState;
   const cfgMaxPerDay =
@@ -222,14 +233,23 @@ function renderPublisherState() {
       : cfgMaxPerDay;
   const pubToday = pState && Number.isFinite(pState.published_today) ? Number(pState.published_today) : 0;
   const capReached = Boolean(pState && pState.daily_cap_reached);
+  const overrideDate = pState && pState.daily_cap_override_date ? String(pState.daily_cap_override_date) : "";
+  const nowDt = new Date();
+  const localToday = `${nowDt.getFullYear()}-${String(nowDt.getMonth() + 1).padStart(2, "0")}-${String(nowDt.getDate()).padStart(2, "0")}`;
+  const overrideActiveToday = Boolean(overrideDate && overrideDate === localToday);
   const capDenominator = maxPerDay === 0 ? "Unlimited" : String(maxPerDay);
 
   if (el.dailyCapBadge) {
-    el.dailyCapBadge.textContent = capReached
-      ? `Published Today: ${pubToday} / ${capDenominator} (Cap Reached)`
-      : `Published Today: ${pubToday} / ${capDenominator}`;
+    if (capReached) {
+      el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator} (Cap Reached)`;
+    } else if (overrideActiveToday && maxPerDay > 0 && pubToday >= maxPerDay) {
+      el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator} (Cap Override)`;
+    } else {
+      el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator}`;
+    }
     el.dailyCapBadge.classList.toggle("cap-reached", capReached);
   }
+  updateForcePublishButton();
 
   if (!pState) {
     el.quotaPauseBanner.classList.add("hidden");
@@ -569,7 +589,9 @@ function renderPlatformChips(platformResults) {
 async function loadQueue() {
   const rawItems = await apiJson("/api/queue?active_only=true");
   const items = rawItems.filter((item) => item.status !== "published" && item.status !== "dry_run");
+  state.queueItems = items;
   el.queueCount.textContent = `${items.length} ${items.length === 1 ? "item" : "items"}`;
+  updateForcePublishButton();
 
   if (!items.length) {
     el.queueTbody.innerHTML = '<tr><td colspan="8" class="empty-cell">No pending or active publish items.</td></tr>';
@@ -1193,6 +1215,56 @@ el.processQueueBtn.addEventListener("click", async () => {
     el.processQueueBtn.disabled = false;
   }
 });
+
+if (el.forcePublishBtn) {
+  el.forcePublishBtn.addEventListener("click", async () => {
+    el.forcePublishBtn.disabled = true;
+    const origLabel = el.forcePublishBtn.textContent;
+    el.forcePublishBtn.textContent = "Force Publishing...";
+    setFeedback(el.queueFeedback, "Forcing next queued clip publish (1-by-1 across platforms)...");
+    try {
+      const result = await apiJson("/api/queue/force-publish-next", { method: "POST" });
+      if (result && result.state) {
+        state.publisherState = result.state;
+        renderPublisherState();
+      }
+      await Promise.all([loadQueue(), loadClips(), loadPublisherState(), loadPublishedCount()]);
+      const paused = Boolean(result && result.state && result.state.publish_paused);
+      const firstItem = result && result.processed && result.processed[0];
+      if (paused) {
+        const reason = result.state.pause_reason || "Platform quota limit reached";
+        setFeedback(
+          el.queueFeedback,
+          `Platform stopped upload (${reason}) — clip kept safely in queue and publishing paused.`,
+          true,
+        );
+      } else if (
+        firstItem &&
+        (firstItem.status === "retry" || firstItem.status === "partial" || firstItem.status === "failed")
+      ) {
+        setFeedback(
+          el.queueFeedback,
+          `Clip ${firstItem.clip_id} status is '${firstItem.status}' (${firstItem.last_error || "see details"}) and remains in queue.`,
+          true,
+        );
+      } else {
+        const nextMsg =
+          result && result.state && result.state.next_scheduled_at
+            ? ` Next clip scheduled ${formatCountdown(result.state.next_scheduled_at)} (30–120m window).`
+            : "";
+        setFeedback(
+          el.queueFeedback,
+          `Force published ${result.count} clip(s) (${result.dry_run ? "DRY_RUN" : "LIVE"}).${nextMsg}`,
+        );
+      }
+    } catch (err) {
+      setFeedback(el.queueFeedback, `Force publish failed: ${err.message}`, true);
+    } finally {
+      el.forcePublishBtn.textContent = origLabel;
+      updateForcePublishButton();
+    }
+  });
+}
 
 el.resumePublishingBtn.addEventListener("click", async () => {
   el.resumePublishingBtn.disabled = true;

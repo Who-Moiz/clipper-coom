@@ -541,6 +541,17 @@ input:focus,
   background: rgba(34, 211, 238, 0.2);
 }
 
+.btn-warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.btn-warn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.65);
+}
+
 .btn-ghost {
   background: var(--surface-elevated);
   color: var(--text);

@@ -24,7 +24,7 @@ from app.models import (
     SourceQueueSubmitRequest,
 )
 from app.render import make_windows_safe_name, probe_qsv_support
-from app.service import PipelineService
+from app.service import PipelineService, PublishForceError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -277,6 +277,25 @@ def create_app(
             "count": len(processed),
             "dry_run": effective_dry_run,
             "processed": [item.model_dump() for item in processed],
+        }
+
+    @application.post("/api/queue/force-publish-next")
+    def force_publish_next(
+        request: Request,
+        dry_run: bool | None = Query(default=None),
+        payload: QueueProcessRequest | None = None,
+    ) -> dict[str, Any]:
+        eff_dry = payload.dry_run if (payload is not None and payload.dry_run is not None) else dry_run
+        try:
+            processed, effective_dry_run, state = _get_service(request).force_publish_next(dry_run=eff_dry)
+        except PublishForceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        return {
+            "count": len(processed),
+            "dry_run": effective_dry_run,
+            "processed": [item.model_dump() for item in processed],
+            "item": processed[0].model_dump() if processed else None,
+            "state": state.model_dump(),
         }
 
     @application.post("/api/queue/{job_id}/retry", response_model=PublishItem)

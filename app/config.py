@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     PUBLISH_MAX_PER_DAY: int = Field(default=14, ge=0)
     PUBLISH_MIN_DELAY_MINUTES: int = Field(default=90, ge=0)
     PUBLISH_MAX_DELAY_MINUTES: int = Field(default=140, ge=0)
+    FORCE_PUBLISH_MIN_DELAY_MINUTES: int = Field(default=30, ge=0)
+    FORCE_PUBLISH_MAX_DELAY_MINUTES: int = Field(default=120, ge=0)
     SMART_SCHEDULER_ENABLED: bool = True
     SMART_SCHEDULER_MIN_SAMPLES: int = Field(default=12, ge=0)
 

@@ -245,6 +245,7 @@ class PublishQueue:
                     paused_platform TEXT,
                     paused_at TEXT,
                     next_scheduled_at TEXT,
+                    daily_cap_override_date TEXT,
                     analytics_snapshot_json TEXT,
                     updated_at TEXT NOT NULL
                 );
@@ -254,6 +255,8 @@ class PublishQueue:
                 str(col_row["name"])
                 for col_row in conn.execute("PRAGMA table_info(publisher_state)").fetchall()
             }
+            if "daily_cap_override_date" not in pub_state_cols:
+                conn.execute("ALTER TABLE publisher_state ADD COLUMN daily_cap_override_date TEXT;")
             if "analytics_snapshot_json" not in pub_state_cols:
                 conn.execute("ALTER TABLE publisher_state ADD COLUMN analytics_snapshot_json TEXT;")
             conn.execute(
@@ -625,9 +628,21 @@ class PublishQueue:
             "SELECT 1 FROM publish_queue WHERE status IN ('pending', 'retry', 'partial') LIMIT 1"
         ).fetchone()
 
-        published_today = self._count_published_today_conn(conn, now=now, local_tz=local_tz)
+        tz = _resolve_local_tz(local_tz)
+        current_now = _utc_now() if now is None else _to_utc(now)
+        today_local_str = current_now.astimezone(tz).date().isoformat()
+        state_keys = set(state_row.keys()) if state_row is not None else set()
+        raw_override = (
+            state_row["daily_cap_override_date"]
+            if state_row is not None and "daily_cap_override_date" in state_keys
+            else None
+        )
+        override_date_str = str(raw_override) if raw_override else None
+        override_active = bool(override_date_str and override_date_str == today_local_str)
+
+        published_today = self._count_published_today_conn(conn, now=current_now, local_tz=tz)
         eff_max_per_day = max(0, int(max_per_day))
-        daily_cap_reached = eff_max_per_day > 0 and published_today >= eff_max_per_day
+        daily_cap_reached = eff_max_per_day > 0 and published_today >= eff_max_per_day and not override_active
 
         state_sched = state_row["next_scheduled_at"] if state_row is not None else None
         if next_row is not None and next_row["sched"]:
@@ -646,6 +661,7 @@ class PublishQueue:
                 published_today=published_today,
                 publish_max_per_day=eff_max_per_day,
                 daily_cap_reached=daily_cap_reached,
+                daily_cap_override_date=override_date_str,
             )
 
         return PublisherState(
@@ -658,8 +674,50 @@ class PublishQueue:
             published_today=published_today,
             publish_max_per_day=eff_max_per_day,
             daily_cap_reached=daily_cap_reached,
+            daily_cap_override_date=override_date_str,
             updated_at=state_row["updated_at"],
         )
+
+    def has_actionable_items(self) -> bool:
+        """Return True when at least one pending, retry, or partial item exists in the queue."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM publish_queue WHERE status IN ('pending', 'retry', 'partial') LIMIT 1"
+            ).fetchone()
+            return row is not None
+
+    def set_daily_cap_override(
+        self,
+        override_date: str | None = None,
+        *,
+        now: datetime | None = None,
+        max_per_day: int = 14,
+        local_tz: tzinfo | None = None,
+    ) -> PublisherState:
+        """Persist local YYYY-MM-DD override date allowing today's queue to bypass the soft cap."""
+        tz = _resolve_local_tz(local_tz)
+        current_now = _utc_now() if now is None else _to_utc(now)
+        now_iso = _format_dt(current_now)
+        target_date = override_date if override_date is not None else current_now.astimezone(tz).date().isoformat()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE publisher_state
+                    SET daily_cap_override_date = ?, updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (target_date, now_iso),
+                )
+                state = self._build_publisher_state(
+                    conn, max_per_day=max_per_day, now=current_now, local_tz=tz
+                )
+                conn.execute("COMMIT")
+                return state
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     def get_publisher_state(
         self,
@@ -736,17 +794,37 @@ class PublishQueue:
                     """,
                     (now_iso,),
                 )
-                conn.execute(
+                rows = conn.execute(
                     """
-                    UPDATE publish_queue
-                    SET next_retry_at = ?,
-                        next_attempt_at = ?,
-                        updated_at = ?
+                    SELECT job_id, next_retry_at, next_attempt_at
+                    FROM publish_queue
                     WHERE status IN ('retry', 'partial')
                       AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL
-                    """,
-                    (now_iso, now_iso, now_iso),
-                )
+                    """
+                ).fetchall()
+                for row in rows:
+                    raw_retry = row["next_retry_at"]
+                    raw_attempt = row["next_attempt_at"]
+                    eff_retry = (
+                        now_iso
+                        if raw_retry is not None and _parse_dt(str(raw_retry)) > current_now
+                        else raw_retry
+                    )
+                    eff_attempt = (
+                        now_iso
+                        if raw_attempt is not None and _parse_dt(str(raw_attempt)) > current_now
+                        else raw_attempt
+                    )
+                    conn.execute(
+                        """
+                        UPDATE publish_queue
+                        SET next_retry_at = ?,
+                            next_attempt_at = ?,
+                            updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (eff_retry, eff_attempt, now_iso, row["job_id"]),
+                    )
                 conn.execute("COMMIT")
                 return self._build_publisher_state(
                     conn, max_per_day=max_per_day, now=current_now, local_tz=local_tz
@@ -761,8 +839,9 @@ class PublishQueue:
         exclude_job_ids: set[str] | None = None,
         *,
         respect_pause: bool = True,
+        ignore_schedule: bool = False,
     ) -> PublishItem | None:
-        """Atomically claim the oldest pending or retry item whose drip/backoff window is due."""
+        """Atomically claim the oldest pending/retry/partial item (bypassing timers when ignore_schedule=True)."""
         current_now = now if now is not None else _utc_now()
         if current_now.tzinfo is None:
             current_now = current_now.replace(tzinfo=timezone.utc)
@@ -783,24 +862,34 @@ class PublishQueue:
                     else None
                 )
 
-                rows = conn.execute(
-                    """
-                    SELECT * FROM publish_queue
-                    WHERE status IN ('pending', 'retry')
-                       OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
-                    ORDER BY created_at ASC, rowid ASC
-                    """
-                ).fetchall()
+                if ignore_schedule:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM publish_queue
+                        WHERE status IN ('pending', 'retry', 'partial')
+                        ORDER BY created_at ASC, rowid ASC
+                        """
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT * FROM publish_queue
+                        WHERE status IN ('pending', 'retry')
+                           OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
+                        ORDER BY created_at ASC, rowid ASC
+                        """
+                    ).fetchall()
                 for row in rows:
                     if row["job_id"] in excluded:
                         continue
                     keys = set(row.keys())
                     raw_attempt = row["next_attempt_at"] if "next_attempt_at" in keys else None
                     due_str = raw_attempt if raw_attempt is not None else row["next_retry_at"]
-                    if due_str is not None and _parse_dt(due_str) > current_now:
-                        break
-                    if row["status"] == "pending" and drip_gate is not None and drip_gate > current_now:
-                        break
+                    if not ignore_schedule:
+                        if due_str is not None and _parse_dt(due_str) > current_now:
+                            break
+                        if row["status"] == "pending" and drip_gate is not None and drip_gate > current_now:
+                            break
 
                     cursor = conn.execute(
                         """
@@ -811,7 +900,7 @@ class PublishQueue:
                         (now_iso, row["job_id"]),
                     )
                     if cursor.rowcount == 1:
-                        if drip_gate is not None and drip_gate <= current_now:
+                        if ignore_schedule or (drip_gate is not None and drip_gate <= current_now):
                             conn.execute(
                                 "UPDATE publisher_state SET next_scheduled_at = NULL, updated_at = ? WHERE id = 1",
                                 (now_iso,),

@@ -280,21 +280,30 @@ def _extract_result_quota_info(result: dict[str, Any]) -> tuple[bool, str | None
     return False, None, ""
 
 
+def _resolve_local_tz(local_tz: tzinfo | None = None) -> tzinfo:
+    return local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+
+
 def _resolve_drip_bounds_seconds(
     client: Any,
     min_delay_minutes: int | None,
     max_delay_minutes: int | None,
+    *,
+    attr_min: str = "PUBLISH_MIN_DELAY_MINUTES",
+    attr_max: str = "PUBLISH_MAX_DELAY_MINUTES",
+    default_min: int = 90,
+    default_max: int = 140,
 ) -> tuple[int, int]:
     client_settings = getattr(client, "settings", None)
     eff_min = (
         int(min_delay_minutes)
         if min_delay_minutes is not None
-        else int(getattr(client_settings, "PUBLISH_MIN_DELAY_MINUTES", 90))
+        else int(getattr(client_settings, attr_min, default_min))
     )
     eff_max = (
         int(max_delay_minutes)
         if max_delay_minutes is not None
-        else int(getattr(client_settings, "PUBLISH_MAX_DELAY_MINUTES", 140))
+        else int(getattr(client_settings, attr_max, default_max))
     )
     low_min = max(0, min(eff_min, eff_max))
     high_min = max(low_min, max(eff_min, eff_max))
@@ -311,7 +320,7 @@ def _ensure_tomorrow_cap_schedule(
     local_tz: tzinfo | None,
     jitter_fn: Callable[[int, int], int] | None,
 ) -> datetime:
-    tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+    tz = _resolve_local_tz(local_tz)
     local_now = current_now.astimezone(tz)
     tomorrow_start_local = datetime(local_now.year, local_now.month, local_now.day, 0, 0, 0, tzinfo=tz) + timedelta(
         days=1
@@ -342,9 +351,12 @@ def process_queue_batch(
     *,
     min_delay_minutes: int | None = None,
     max_delay_minutes: int | None = None,
+    force_min_delay_minutes: int | None = None,
+    force_max_delay_minutes: int | None = None,
     max_per_day: int | None = None,
     smart_scheduler_enabled: bool | None = None,
     optimal_hours: Sequence[int] | None = None,
+    force: bool = False,
     now: datetime | None = None,
     delay_fn: Callable[[int, int], int] | None = None,
     jitter_fn: Callable[[int, int], int] | None = None,
@@ -371,20 +383,39 @@ def process_queue_batch(
     if current_now.tzinfo is None:
         current_now = current_now.replace(tzinfo=timezone.utc)
 
-    pub_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=local_tz)
+    tz = _resolve_local_tz(local_tz)
+    pub_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=tz)
     if pub_state.publish_paused:
         logger.info("Publish scheduler is paused; skipping queue processing.")
         return []
 
-    low_sec, high_sec = _resolve_drip_bounds_seconds(client, min_delay_minutes, max_delay_minutes)
-    if not eff_dry_mode and eff_max_per_day > 0 and pub_state.daily_cap_reached:
+    today_local_str = current_now.astimezone(tz).date().isoformat()
+    override_active = bool(pub_state.daily_cap_override_date == today_local_str)
+    use_force_window = force or override_active
+
+    if use_force_window:
+        low_sec, high_sec = _resolve_drip_bounds_seconds(
+            client,
+            force_min_delay_minutes,
+            force_max_delay_minutes,
+            attr_min="FORCE_PUBLISH_MIN_DELAY_MINUTES",
+            attr_max="FORCE_PUBLISH_MAX_DELAY_MINUTES",
+            default_min=30,
+            default_max=120,
+        )
+        apply_smart_nudging = False
+    else:
+        low_sec, high_sec = _resolve_drip_bounds_seconds(client, min_delay_minutes, max_delay_minutes)
+        apply_smart_nudging = eff_smart
+
+    if not force and not eff_dry_mode and eff_max_per_day > 0 and pub_state.daily_cap_reached:
         tomorrow_slot = _ensure_tomorrow_cap_schedule(
             queue,
             current_now=current_now,
             existing_next_scheduled_at=pub_state.next_scheduled_at,
             optimal_hours=eff_hours,
             min_delay_seconds=low_sec,
-            local_tz=local_tz,
+            local_tz=tz,
             jitter_fn=jitter_fn,
         )
         logger.info(
@@ -396,7 +427,7 @@ def process_queue_batch(
         return []
 
     processed: list[PublishItem] = []
-    item = queue.claim_next_due(now=current_now)
+    item = queue.claim_next_due(now=current_now, respect_pause=True, ignore_schedule=force)
     if item is None:
         return processed
 
@@ -504,14 +535,17 @@ def process_queue_batch(
     if on_item_processed is not None:
         on_item_processed(updated)
 
-    if not quota_paused and updated.status == "published":
-        after_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=local_tz)
-        if not eff_dry_mode and eff_max_per_day > 0 and after_state.daily_cap_reached:
+    should_schedule_next = not quota_paused and (
+        updated.status == "published" or (force and updated.status == "dry_run")
+    )
+    if should_schedule_next:
+        after_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=tz)
+        if not use_force_window and not eff_dry_mode and eff_max_per_day > 0 and after_state.daily_cap_reached:
             tomorrow_slot = compute_tomorrow_first_optimal_slot(
                 current_now,
                 optimal_hours=eff_hours,
                 min_delay_seconds=low_sec,
-                local_tz=local_tz,
+                local_tz=tz,
                 jitter_fn=jitter_fn,
             )
             scheduled_next = queue.schedule_daily_cap_wait(tomorrow_slot, now=current_now)
@@ -527,17 +561,21 @@ def process_queue_batch(
             clamped_delay = max(0, int(delay_seconds))
             candidate_utc = current_now + timedelta(seconds=clamped_delay)
             min_allowed_utc = current_now + timedelta(seconds=low_sec)
-            if eff_smart:
+            if apply_smart_nudging:
                 target_utc = find_next_optimal_slot(
                     candidate_utc,
                     optimal_hours=eff_hours,
                     min_allowed_utc=min_allowed_utc,
-                    local_tz=local_tz,
+                    local_tz=tz,
                     jitter_fn=jitter_fn,
                 )
             else:
                 target_utc = candidate_utc
-            scheduled_next = queue.schedule_next_at(target_utc, now=current_now)
+            scheduled_next = queue.schedule_next_at(
+                target_utc,
+                now=current_now,
+                include_retries=use_force_window,
+            )
             if scheduled_next is not None:
                 logger.info(
                     "Scheduled next clip %s (%s) in %.1f minutes (%s).",

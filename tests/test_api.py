@@ -121,6 +121,10 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         assert "/api/source-queue/clear-finished" in js_resp.text
         assert "selectJobById" in js_resp.text
         assert "clear-finished-sources-btn" in index_resp.text
+        assert "force-publish-btn" in index_resp.text
+        assert "/api/queue/force-publish-next" in js_resp.text
+        assert "updateForcePublishButton" in js_resp.text
+        assert ".btn-warn" in css_resp.text
 
         favicon_resp = client.get("/favicon.ico")
         assert favicon_resp.status_code == 204
@@ -1709,3 +1713,159 @@ def test_clear_finished_source_queue_preserves_active_and_history(tmp_path: Path
         # Job & publish queue history must remain completely intact.
         assert [j["job_id"] for j in client.get("/api/jobs").json()] == ["job_done1"]
         assert [q["job_id"] for q in client.get("/api/queue").json()] == [pub_item.job_id]
+
+
+def test_api_force_publish_next_endpoint_cap_override_drip_and_quota_pause(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+
+    from app.publisher import MultiPlatformPublisher, ZernioClient
+
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "DRY_RUN": False,
+            "DELETE_AFTER_PUBLISH": True,
+            "PUBLISH_MAX_PER_DAY": 14,
+            "FORCE_PUBLISH_MIN_DELAY_MINUTES": 30,
+            "FORCE_PUBLISH_MAX_DELAY_MINUTES": 120,
+            "ZERNIO_API_KEY": "z_pri",
+            "ZERNIO_API_KEY_2": "z_sec",
+            "ZERNIO_API_URL": "https://zernio.com/api/v1",
+            "ZERNIO_TIKTOK_ID": "acc_tt",
+            "ZERNIO_INSTAGRAM_ID": "acc_ig",
+            "ZERNIO_YOUTUBE_ID": "acc_yt",
+            "ZERNIO_FACEBOOK_ID": "acc_fb",
+        }
+    )
+    app = create_app(settings)
+    svc = app.state.service
+    monkeypatch.setattr(svc, "start_background_workers", lambda **kw: None)
+    monkeypatch.setattr(svc, "stop_background_workers", lambda: None)
+
+    out_dir = settings.OUTPUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Seed timestamps cleanly within today's local date so real wall-clock endpoint checks count today's 14.
+    local_today_start = datetime.now().astimezone().replace(hour=0, minute=0, second=5, microsecond=0)
+    seed_utc = local_today_start.astimezone(timezone.utc)
+    local_today_str = local_today_start.date().isoformat()
+
+    with TestClient(app) as client:
+        # Empty queue returns HTTP 409 cleanly.
+        empty_resp = client.post("/api/queue/force-publish-next")
+        assert empty_resp.status_code == 409
+
+        for idx in range(1, 15):
+            vp = out_dir / f"api_f_{idx:02d}.mp4"
+            vp.write_bytes(b"mp4")
+            seeded = svc.queue.enqueue(
+                clip_id=f"api-force-{idx:02d}",
+                video_path=str(vp),
+                caption=f"Seed {idx}",
+                platforms=["youtube", "facebook", "tiktok", "instagram"],
+                dry_run=False,
+            )
+            svc.queue.mark_succeeded(
+                seeded.job_id,
+                external_post_id=f"af_ext_{idx}",
+                dry_run=False,
+                now=seed_utc + timedelta(seconds=idx),
+            )
+
+        v15 = out_dir / "api_f_15.mp4"
+        v16 = out_dir / "api_f_16.mp4"
+        v15.write_bytes(b"mp4-15")
+        v16.write_bytes(b"mp4-16")
+        svc.queue.enqueue(
+            clip_id="api-force-15",
+            video_path=str(v15),
+            caption="Force 15",
+            platforms=["youtube", "facebook", "tiktok", "instagram"],
+            dry_run=False,
+        )
+        c16 = svc.queue.enqueue(
+            clip_id="api-force-16",
+            video_path=str(v16),
+            caption="Force 16",
+            platforms=["youtube", "facebook", "tiktok", "instagram"],
+            dry_run=False,
+        )
+
+        # Daily cap is reached before forcing.
+        st_before = client.get("/api/queue/state").json()
+        assert st_before["daily_cap_reached"] is True
+        assert st_before["published_today"] == 14
+
+        mode = {"quota_stop": False}
+
+        def _pri(request: httpx.Request) -> httpx.Response:
+            if str(request.url).endswith("/media/presign"):
+                return httpx.Response(
+                    200, json={"uploadUrl": "https://r2.pri/up", "publicUrl": "https://cdn.zernio.com/p.mp4"}
+                )
+            if request.method == "PUT":
+                return httpx.Response(200)
+            if mode["quota_stop"]:
+                return httpx.Response(429, json={"error": "Daily limit reached on TikTok"})
+            return httpx.Response(201, json={"post": {"_id": "p_ok", "platforms": []}})
+
+        def _sec(request: httpx.Request) -> httpx.Response:
+            if str(request.url).endswith("/media/presign"):
+                return httpx.Response(
+                    200, json={"uploadUrl": "https://r2.sec/up", "publicUrl": "https://cdn.zernio.com/s.mp4"}
+                )
+            if request.method == "PUT":
+                return httpx.Response(200)
+            return httpx.Response(201, json={"post": {"_id": "s_ok", "platforms": []}})
+
+        def _make_pub(*a, **kw):
+            return MultiPlatformPublisher(
+                settings=settings,
+                zernio_client=ZernioClient(
+                    settings=settings,
+                    client=httpx.Client(transport=httpx.MockTransport(_pri)),
+                    api_key=settings.ZERNIO_API_KEY,
+                    provider_label="zernio",
+                ),
+                zernio_secondary_client=ZernioClient(
+                    settings=settings,
+                    client=httpx.Client(transport=httpx.MockTransport(_sec)),
+                    api_key=settings.ZERNIO_API_KEY_2,
+                    provider_label="zernio_2",
+                ),
+            )
+
+        monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+
+        # 1. Force publish clip 15 succeeds across 4 platforms, sets daily override, and sets 30-120m drip timer.
+        before_call = datetime.now(timezone.utc)
+        resp1 = client.post("/api/queue/force-publish-next")
+        after_call = datetime.now(timezone.utc)
+        assert resp1.status_code == 200
+        d1 = resp1.json()
+        assert d1["count"] == 1
+        assert d1["processed"][0]["clip_id"] == "api-force-15"
+        assert d1["processed"][0]["status"] == "published"
+        assert not v15.exists()
+        assert d1["state"]["daily_cap_override_date"] == local_today_str
+        assert d1["state"]["daily_cap_reached"] is False
+        assert d1["state"]["published_today"] == 15
+        next_dt = datetime.fromisoformat(d1["state"]["next_scheduled_at"])
+        assert before_call + timedelta(minutes=29) <= next_dt <= after_call + timedelta(minutes=121)
+
+        # 2. Second forced publish encounters platform 429 quota stop -> keeps clip 16 intact & pauses queue.
+        mode["quota_stop"] = True
+        resp2 = client.post("/api/queue/force-publish-next")
+        assert resp2.status_code == 200
+        d2 = resp2.json()
+        assert d2["processed"][0]["job_id"] == c16.job_id
+        assert d2["processed"][0]["status"] == "partial"
+        assert d2["state"]["publish_paused"] is True
+        assert v16.is_file()
+
+        # 3. Calling force-publish-next while already quota-paused returns HTTP 409.
+        blocked_resp = client.post("/api/queue/force-publish-next")
+        assert blocked_resp.status_code == 409
