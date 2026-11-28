@@ -8,7 +8,7 @@ import math
 import random
 import re
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import httpx
 
@@ -24,6 +24,10 @@ _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _DEFAULT_GEMINI_MAX_RETRIES = 4
 _DEFAULT_GEMINI_RETRY_DELAYS = (2.0, 5.0, 12.0, 25.0)
 _DEFAULT_WINDOW_PACE_SECONDS = 1.5
+_DAILY_QUOTA_429_PATTERN = re.compile(
+    r"free_tier_requests|requests per day|tokens per day|\brpd\b|\btpd\b",
+    re.IGNORECASE,
+)
 
 _ENERGY_KEYWORDS = (
     "clutch",
@@ -538,7 +542,16 @@ def _gemini_candidate_models(settings: Settings) -> list[str]:
         cleaned = str(raw).strip()
         if cleaned and cleaned not in models:
             models.append(cleaned)
-    return models or ["gemini-2.5-flash"]
+    return models or ["gemini-3.5-flash-lite"]
+
+
+def is_model_circuit_breaker_trigger(status_code: int, body_text: str) -> tuple[bool, str | None]:
+    """Return (True, reason) for permanent/daily model errors (HTTP 404 or daily-quota HTTP 429)."""
+    if status_code == 404:
+        return True, "HTTP 404 (model not found or retired)"
+    if status_code == 429 and _DAILY_QUOTA_429_PATTERN.search(body_text or ""):
+        return True, "HTTP 429 daily quota exhausted"
+    return False, None
 
 
 def _parse_retry_after_seconds(header_value: str | None) -> float | None:
@@ -574,8 +587,12 @@ def _post_json_with_retry(
     sleep_fn: Callable[[float], None],
     max_retries: int,
     retry_delays: tuple[float, ...],
+    disabled_models: set[str] | None = None,
 ) -> tuple[tuple[dict[str, Any], list[dict[str, Any]]] | None, str | None, bool]:
-    """POST JSON payload with exponential backoff + jitter on HTTP 429/5xx and transport errors."""
+    """POST JSON payload with per-job circuit breaker (404 / daily 429) and transient backoff."""
+    if disabled_models is not None and model_name in disabled_models:
+        return None, f"{provider_name} model '{model_name}' skipped (circuit-breaker disabled).", True
+
     last_error = ""
     last_retryable = False
     total_attempts = max(1, max_retries + 1)
@@ -583,25 +600,38 @@ def _post_json_with_retry(
     for attempt in range(total_attempts):
         try:
             response = active_client.post(url, headers=headers, json=payload)
-            if response.status_code in _RETRYABLE_STATUS_CODES:
-                detail = response.text.strip()[:400]
-                last_error = f"{provider_name} API ({model_name}) returned HTTP {response.status_code}: {detail}"
-                last_retryable = True
-                if attempt < max_retries:
-                    delay = _compute_backoff_delay(
-                        attempt,
-                        retry_delays,
-                        _parse_retry_after_seconds(response.headers.get("Retry-After")),
-                    )
-                    logger.warning("%s; retrying in %.2fs (%d/%d).", last_error, delay, attempt + 1, max_retries)
-                    sleep_fn(delay)
-                    continue
-                return None, last_error, True
-
             if response.status_code >= 400:
-                detail = response.text.strip()[:400]
-                err = f"{provider_name} API ({model_name}) returned HTTP {response.status_code}: {detail}"
-                return None, err, response.status_code == 404
+                detail = response.text.strip()[:500]
+                trip_breaker, breaker_reason = is_model_circuit_breaker_trigger(response.status_code, detail)
+                if trip_breaker:
+                    err = (
+                        f"{provider_name} API ({model_name}) returned HTTP {response.status_code} "
+                        f"[{breaker_reason}]: {detail[:260]}"
+                    )
+                    if disabled_models is not None:
+                        disabled_models.add(model_name)
+                    logger.warning("Circuit breaker disabled %s model '%s': %s", provider_name, model_name, err)
+                    return None, err, True
+
+                if response.status_code in _RETRYABLE_STATUS_CODES:
+                    last_error = (
+                        f"{provider_name} API ({model_name}) returned HTTP "
+                        f"{response.status_code}: {detail[:300]}"
+                    )
+                    last_retryable = True
+                    if attempt < max_retries:
+                        delay = _compute_backoff_delay(
+                            attempt,
+                            retry_delays,
+                            _parse_retry_after_seconds(response.headers.get("Retry-After")),
+                        )
+                        logger.warning("%s; retrying in %.2fs (%d/%d).", last_error, delay, attempt + 1, max_retries)
+                        sleep_fn(delay)
+                        continue
+                    return None, last_error, True
+
+                err = f"{provider_name} API ({model_name}) returned HTTP {response.status_code}: {detail[:300]}"
+                return None, err, False
 
             response_data = response.json()
             if not isinstance(response_data, dict):
@@ -622,7 +652,7 @@ def _post_json_with_retry(
 
 def _groq_candidate_models(settings: Settings) -> list[str]:
     models: list[str] = []
-    for raw in (settings.GROQ_SELECTOR_MODEL, settings.GROQ_SELECTOR_FALLBACK_MODEL):
+    for raw in [settings.GROQ_MODEL, *(settings.GROQ_FALLBACK_MODELS or [])]:
         cleaned = str(raw).strip()
         if cleaned and cleaned not in models:
             models.append(cleaned)
@@ -666,7 +696,8 @@ def _build_groq_payload(
     }
 
 
-def _request_groq_window(
+def _run_provider_chain(
+    provider: Literal["groq", "gemini"],
     window_transcript: TranscriptResult,
     metadata: dict[str, Any],
     settings: Settings,
@@ -680,45 +711,160 @@ def _request_groq_window(
     sleep_fn: Callable[[float], None],
     max_retries: int,
     retry_delays: tuple[float, ...],
-) -> tuple[tuple[dict[str, Any], list[dict[str, Any]]] | None, str | None, str | None]:
-    """Fall back to Groq fast chat completions endpoint when all Gemini models are unavailable."""
-    url = _groq_chat_url(settings.GROQ_BASE_URL)
-    headers = {
-        "Authorization": f"Bearer {settings.GROQ_API_KEY.strip()}",
-        "Content-Type": "application/json",
-    }
-    groq_retries = min(max_retries, 2)
-    last_err: str | None = None
-
-    for groq_model in _groq_candidate_models(settings):
-        payload = _build_groq_payload(
+    disabled_models: set[str],
+) -> tuple[tuple[dict[str, Any], list[dict[str, Any]]] | None, str | None, list[tuple[str, str]]]:
+    """Try each enabled model for a single provider, honoring disabled_models circuit breaker."""
+    if provider == "groq":
+        provider_label = "Groq"
+        models = _groq_candidate_models(settings)
+        headers = {
+            "Authorization": f"Bearer {settings.GROQ_API_KEY.strip()}",
+            "Content-Type": "application/json",
+        }
+        parse_fn = _parse_groq_chat_json
+        shared_gemini_payload: dict[str, Any] | None = None
+    else:
+        provider_label = "Gemini"
+        models = _gemini_candidate_models(settings)
+        headers = {
+            "x-goog-api-key": settings.GEMINI_API_KEY.strip(),
+            "Content-Type": "application/json",
+        }
+        parse_fn = _parse_gemini_json
+        shared_gemini_payload = _build_gemini_payload(
             window_transcript,
             metadata,
             max_clips,
             min_duration,
             max_duration,
-            groq_model,
             window_start=window_start,
             window_end=window_end,
         )
-        parsed, err_msg, try_next = _post_json_with_retry(
-            provider_name="Groq",
-            model_name=groq_model,
+
+    failures: list[tuple[str, str]] = []
+    for idx, model_name in enumerate(models):
+        if model_name in disabled_models:
+            continue
+
+        if provider == "groq":
+            url = _groq_chat_url(settings.GROQ_BASE_URL)
+            payload = _build_groq_payload(
+                window_transcript,
+                metadata,
+                max_clips,
+                min_duration,
+                max_duration,
+                model_name,
+                window_start=window_start,
+                window_end=window_end,
+            )
+        else:
+            url = _gemini_generate_url(settings.GEMINI_BASE_URL, model_name)
+            assert shared_gemini_payload is not None
+            payload = shared_gemini_payload
+
+        parsed, err_msg, try_next_model = _post_json_with_retry(
+            provider_name=provider_label,
+            model_name=model_name,
             url=url,
             headers=headers,
             payload=payload,
             active_client=active_client,
-            parse_fn=_parse_groq_chat_json,
+            parse_fn=parse_fn,
             sleep_fn=sleep_fn,
-            max_retries=groq_retries,
+            max_retries=max_retries,
             retry_delays=retry_delays,
+            disabled_models=disabled_models,
         )
         if parsed is not None:
-            return parsed, None, groq_model
-        last_err = err_msg
-        if not try_next:
+            return parsed, model_name, failures
+
+        if err_msg:
+            failures.append((model_name, err_msg))
+        if not try_next_model:
             break
-    return None, last_err, None
+        if idx + 1 < len(models):
+            logger.warning(
+                "%s model '%s' failed (%s); switching to next fallback model.",
+                provider_label,
+                model_name,
+                err_msg,
+            )
+
+    return None, None, failures
+
+
+def _request_window(
+    window_transcript: TranscriptResult,
+    metadata: dict[str, Any],
+    settings: Settings,
+    active_client: httpx.Client,
+    *,
+    max_clips: int,
+    min_duration: float,
+    max_duration: float,
+    window_start: float,
+    window_end: float,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_retries: int = _DEFAULT_GEMINI_MAX_RETRIES,
+    retry_delays: tuple[float, ...] = _DEFAULT_GEMINI_RETRY_DELAYS,
+    warnings_out: list[str] | None = None,
+    disabled_models: set[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    breaker_set = disabled_models if disabled_models is not None else set()
+    primary: Literal["groq", "gemini"] = "groq" if settings.LLM_PRIMARY_PROVIDER == "groq" else "gemini"
+    provider_order: tuple[Literal["groq", "gemini"], ...] = (
+        ("groq", "gemini") if primary == "groq" else ("gemini", "groq")
+    )
+    available_providers = [
+        prov
+        for prov in provider_order
+        if (settings.GROQ_API_KEY.strip() if prov == "groq" else settings.GEMINI_API_KEY.strip())
+    ]
+
+    all_failures: list[tuple[str, str, str]] = []
+    for prov_idx, prov in enumerate(available_providers):
+        parsed, used_model, failures = _run_provider_chain(
+            prov,
+            window_transcript,
+            metadata,
+            settings,
+            active_client,
+            max_clips=max_clips,
+            min_duration=min_duration,
+            max_duration=max_duration,
+            window_start=window_start,
+            window_end=window_end,
+            sleep_fn=sleep_fn,
+            max_retries=max_retries,
+            retry_delays=retry_delays,
+            disabled_models=breaker_set,
+        )
+        for failed_model, err in failures:
+            all_failures.append((prov, failed_model, err))
+
+        if parsed is not None:
+            if all_failures and warnings_out is not None and used_model is not None:
+                first_prov, first_model, first_err = all_failures[0]
+                note = (
+                    f"LLM primary {first_prov} model '{first_model}' failed ({first_err}); "
+                    f"used fallback {prov} model '{used_model}'."
+                )
+                if note not in warnings_out:
+                    warnings_out.append(note)
+            return parsed
+
+        if prov_idx + 1 < len(available_providers):
+            logger.warning(
+                "Provider '%s' exhausted for window %.0f-%.0fs; falling back to '%s'.",
+                prov,
+                window_start,
+                window_end,
+                available_providers[prov_idx + 1],
+            )
+
+    last_err = all_failures[-1][2] if all_failures else "LLM clip selection request failed."
+    raise ClipSelectionError(last_err)
 
 
 def _request_gemini_window(
@@ -737,95 +883,22 @@ def _request_gemini_window(
     retry_delays: tuple[float, ...] = _DEFAULT_GEMINI_RETRY_DELAYS,
     warnings_out: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    payload = _build_gemini_payload(
+    """Backward-compatible wrapper around :func:`_request_window`."""
+    return _request_window(
         window_transcript,
         metadata,
-        max_clips,
-        min_duration,
-        max_duration,
+        settings,
+        active_client,
+        max_clips=max_clips,
+        min_duration=min_duration,
+        max_duration=max_duration,
         window_start=window_start,
         window_end=window_end,
+        sleep_fn=sleep_fn,
+        max_retries=max_retries,
+        retry_delays=retry_delays,
+        warnings_out=warnings_out,
     )
-    models = _gemini_candidate_models(settings)
-    primary_model = models[0]
-    headers = {
-        "x-goog-api-key": settings.GEMINI_API_KEY.strip(),
-        "Content-Type": "application/json",
-    }
-    model_errors: list[str] = []
-    any_unavailable = False
-
-    for model_idx, model_name in enumerate(models):
-        parsed, err_msg, try_next_model = _post_json_with_retry(
-            provider_name="Gemini",
-            model_name=model_name,
-            url=_gemini_generate_url(settings.GEMINI_BASE_URL, model_name),
-            headers=headers,
-            payload=payload,
-            active_client=active_client,
-            parse_fn=_parse_gemini_json,
-            sleep_fn=sleep_fn,
-            max_retries=max_retries,
-            retry_delays=retry_delays,
-        )
-        if parsed is not None:
-            if model_idx > 0 and warnings_out is not None:
-                note = (
-                    f"Gemini primary model '{primary_model}' failed ({model_errors[0]}); "
-                    f"used fallback model '{model_name}'."
-                )
-                if note not in warnings_out:
-                    warnings_out.append(note)
-            return parsed
-
-        if err_msg:
-            model_errors.append(err_msg)
-        if try_next_model:
-            any_unavailable = True
-        else:
-            break
-        if model_idx + 1 < len(models):
-            logger.warning(
-                "Gemini model '%s' exhausted retries (%s); switching to fallback model '%s'.",
-                model_name,
-                err_msg,
-                models[model_idx + 1],
-            )
-
-    if any_unavailable and settings.GROQ_API_KEY.strip():
-        logger.warning(
-            "All Gemini models unavailable for window %.0f-%.0fs; falling back to Groq LLM.",
-            window_start,
-            window_end,
-        )
-        groq_parsed, groq_err, used_groq_model = _request_groq_window(
-            window_transcript,
-            metadata,
-            settings,
-            active_client,
-            max_clips=max_clips,
-            min_duration=min_duration,
-            max_duration=max_duration,
-            window_start=window_start,
-            window_end=window_end,
-            sleep_fn=sleep_fn,
-            max_retries=max_retries,
-            retry_delays=retry_delays,
-        )
-        if groq_parsed is not None:
-            if warnings_out is not None:
-                gem_err = model_errors[-1] if model_errors else "Gemini unavailable"
-                note = (
-                    f"All Gemini models unavailable ({gem_err}); "
-                    f"used Groq fallback LLM '{used_groq_model}'."
-                )
-                if note not in warnings_out:
-                    warnings_out.append(note)
-            return groq_parsed
-        if groq_err:
-            model_errors.append(groq_err)
-
-    raise ClipSelectionError(model_errors[-1] if model_errors else "Gemini clip selection request failed.")
 
 
 def select_viral_clips(
@@ -844,7 +917,7 @@ def select_viral_clips(
     max_retries: int | None = None,
     retry_delays: tuple[float, ...] | None = None,
 ) -> list[ClipCandidate]:
-    """Select 35-120s complete-story viral clips using Gemini + Groq LLM fallback or heuristic fallback."""
+    """Select 35-120s viral clips via configured primary LLM provider with circuit-breaker fallback."""
     min_dur = float(settings.MIN_CLIP_SECONDS if min_duration is None else min_duration)
     max_dur = float(settings.MAX_CLIP_SECONDS if max_duration is None else max_duration)
     if min_dur <= 0 or max_dur < min_dur:
@@ -863,15 +936,19 @@ def select_viral_clips(
         return []
 
     use_fallback = settings.DRY_RUN if allow_heuristic_fallback is None else allow_heuristic_fallback
-    if not settings.GEMINI_API_KEY.strip():
+    has_groq = bool(settings.GROQ_API_KEY.strip())
+    has_gemini = bool(settings.GEMINI_API_KEY.strip())
+    if not has_groq and not has_gemini:
         if use_fallback:
             if warnings_out is not None:
                 warnings_out.append(
-                    f"GEMINI_API_KEY is missing; used heuristic {min_dur:.0f}-{max_dur:.0f}s "
+                    f"GROQ_API_KEY and GEMINI_API_KEY are missing; used heuristic {min_dur:.0f}-{max_dur:.0f}s "
                     "sentence-aligned fallback selector."
                 )
             return _heuristic_select_clips(transcript, metadata, resolved_max, min_dur, max_dur)
-        raise ClipSelectionError("GEMINI_API_KEY is missing; set GEMINI_API_KEY or enable DRY_RUN fallback.")
+        raise ClipSelectionError(
+            "Both GROQ_API_KEY and GEMINI_API_KEY are missing; set an API key or enable DRY_RUN fallback."
+        )
 
     windows = _chunk_transcript_windows(transcript)
     per_window_max = (
@@ -882,6 +959,7 @@ def select_viral_clips(
 
     own_client = client is None
     active_client = client or httpx.Client(timeout=httpx.Timeout(90.0, connect=15.0))
+    disabled_models: set[str] = set()
     all_raw_clips: list[dict[str, Any]] = []
     top_creator: str | None = None
     top_game: str | None = None
@@ -893,7 +971,7 @@ def select_viral_clips(
             if idx > 0 and eff_pace > 0:
                 sleep_fn(eff_pace)
             try:
-                top_obj, raw_clips = _request_gemini_window(
+                top_obj, raw_clips = _request_window(
                     win_transcript,
                     metadata,
                     settings,
@@ -907,6 +985,7 @@ def select_viral_clips(
                     max_retries=eff_max_retries,
                     retry_delays=eff_retry_delays,
                     warnings_out=warnings_out,
+                    disabled_models=disabled_models,
                 )
                 succeeded_windows += 1
                 top_creator = top_creator or _first_non_empty(top_obj.get("creator"))
@@ -919,11 +998,11 @@ def select_viral_clips(
             active_client.close()
 
     if succeeded_windows == 0:
-        err_summary = window_errors[0] if window_errors else "Gemini selection failed."
+        err_summary = window_errors[0] if window_errors else "LLM selection failed."
         if use_fallback:
             if warnings_out is not None:
                 warnings_out.append(
-                    f"Gemini clip selection failed ({err_summary}); fell back to heuristic "
+                    f"LLM clip selection failed ({err_summary}); fell back to heuristic "
                     f"{min_dur:.0f}-{max_dur:.0f}s selector."
                 )
             return _heuristic_select_clips(transcript, metadata, resolved_max, min_dur, max_dur)
@@ -931,7 +1010,7 @@ def select_viral_clips(
 
     if window_errors and warnings_out is not None:
         warnings_out.append(
-            f"Gemini failed on {len(window_errors)}/{len(windows)} transcript window(s): {window_errors[0]}"
+            f"LLM failed on {len(window_errors)}/{len(windows)} transcript window(s): {window_errors[0]}"
         )
 
     return validate_and_normalize_candidates(

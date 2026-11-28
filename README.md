@@ -85,11 +85,13 @@
 | `DELETE_AFTER_PUBLISH` | `true` | Delete local clip `.mp4` (and job source media once all clips finish) in live mode |
 | `PUBLISH_MIN_DELAY_MINUTES` | `30` | Minimum randomized wait between live published clips |
 | `PUBLISH_MAX_DELAY_MINUTES` | `120` | Maximum randomized wait between live published clips |
-| `GROQ_API_KEY` | — | Groq key for Whisper audio alignment and fallback viral clip selection |
-| `GROQ_SELECTOR_MODEL` | `llama-3.3-70b-versatile` | Groq chat model used if all Gemini models fail |
-| `GEMINI_API_KEY` | — | Google Gemini API key for viral moment selection |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Primary Gemini model |
-| `GEMINI_FALLBACK_MODELS` | `gemini-2.5-flash-lite,gemini-2.0-flash` | Ordered Gemini fallback models on `503`/`429` |
+| `GROQ_API_KEY` | — | Groq key for Whisper audio alignment and primary viral clip LLM |
+| `LLM_PRIMARY_PROVIDER` | `groq` | Primary viral selection provider (`groq` or `gemini`) |
+| `GROQ_MODEL` | `llama-3.3-70b-versatile` | Primary Groq viral clip selection LLM |
+| `GROQ_FALLBACK_MODELS` | `meta-llama/llama-4-scout-17b-16e-instruct,llama-3.1-8b-instant` | Ordered Groq fallback LLMs on transient errors/rate limits |
+| `GEMINI_API_KEY` | — | Google Gemini API key (backup or primary when configured) |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Primary Gemini model |
+| `GEMINI_FALLBACK_MODELS` | `gemini-3.8-flash` | Ordered Gemini fallback models on `503`/`429` |
 | `ZERNIO_API_KEY` | — | Primary Zernio account key (**TikTok** & **Instagram**) |
 | `ZERNIO_API_KEY_2` | — | Secondary Zernio account key (**YouTube** & **Facebook**) |
 | `ZERNIO_TIKTOK_ID` / `ZERNIO_INSTAGRAM_ID` | auto-discovered | Optional explicit account IDs for Primary Zernio |

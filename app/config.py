@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     PUBLISH_MIN_DELAY_MINUTES: int = 30
     PUBLISH_MAX_DELAY_MINUTES: int = 120
 
+    LLM_PRIMARY_PROVIDER: Literal["groq", "gemini"] = "groq"
+
     GROQ_API_KEY: str = ""
     GROQ_WHISPER_MODEL: str = "whisper-large-v3-turbo"
     GROQ_FALLBACK_MODEL: str = "whisper-large-v3"
@@ -32,14 +34,16 @@ class Settings(BaseSettings):
     GROQ_BASE_URL: str = "https://api.groq.com/openai/v1"
     GROQ_MAX_FILE_BYTES: int = 20 * 1024 * 1024
     GROQ_CHUNK_SECONDS: float = 600.0
-    GROQ_SELECTOR_MODEL: str = "llama-3.3-70b-versatile"
-    GROQ_SELECTOR_FALLBACK_MODEL: str = "llama-3.1-8b-instant"
+    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_FALLBACK_MODELS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.1-8b-instant"]
+    )
     YOUTUBE_SUBTITLE_LANGS: str = "en,-live_chat"
 
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
-    GEMINI_FALLBACK_MODELS: list[str] = Field(
-        default_factory=lambda: ["gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_FALLBACK_MODELS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["gemini-3.8-flash"]
     )
     GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta"
     GEMINI_MAX_RETRIES: int = 4
@@ -69,9 +73,16 @@ class Settings(BaseSettings):
     FFPROBE_BIN: str = "ffprobe"
     YTDLP_BIN: str = "yt-dlp"
 
-    @field_validator("GEMINI_FALLBACK_MODELS", mode="before")
+    @field_validator("LLM_PRIMARY_PROVIDER", mode="before")
     @classmethod
-    def _coerce_gemini_fallback_models(cls, value: Any) -> list[str]:
+    def _normalize_primary_provider(cls, value: Any) -> str:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return str(value).strip().lower()
+
+    @field_validator("GEMINI_FALLBACK_MODELS", "GROQ_FALLBACK_MODELS", mode="before")
+    @classmethod
+    def _coerce_model_list(cls, value: Any) -> list[str]:
         if value is None:
             return []
         if isinstance(value, str):

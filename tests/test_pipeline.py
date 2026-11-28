@@ -441,7 +441,13 @@ def test_select_viral_clips_gemini_validation_and_heuristic_fallback() -> None:
             },
         )
 
-    settings = Settings(GEMINI_API_KEY="gem_test_key", DRY_RUN=True)
+    settings = Settings(
+        _env_file=None,
+        LLM_PRIMARY_PROVIDER="gemini",
+        GEMINI_API_KEY="gem_test_key",
+        GROQ_API_KEY="",
+        DRY_RUN=True,
+    )
     assert settings.MIN_CLIP_SECONDS == 35.0
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         clips = select_viral_clips(transcript, metadata, settings, max_clips=3, client=client)
@@ -462,21 +468,25 @@ def test_select_viral_clips_gemini_validation_and_heuristic_fallback() -> None:
     assert clips[1].end <= 185.0  # capped to <= 120s
     assert 35.0 <= clips[1].duration <= 120.0
 
-    # Missing Gemini key with DRY_RUN=False raises
-    with pytest.raises(ClipSelectionError, match="GEMINI_API_KEY"):
-        select_viral_clips(transcript, metadata, Settings(GEMINI_API_KEY="", DRY_RUN=False))
+    # Missing both LLM keys with DRY_RUN=False raises
+    with pytest.raises(ClipSelectionError, match="API_KEY"):
+        select_viral_clips(
+            transcript,
+            metadata,
+            Settings(_env_file=None, GEMINI_API_KEY="", GROQ_API_KEY="", DRY_RUN=False),
+        )
 
-    # Missing Gemini key with DRY_RUN=True falls back with warning and produces 35-120s clips
+    # Missing LLM keys with DRY_RUN=True falls back with warning and produces 35-120s clips
     sel_warnings: list[str] = []
     heuristic = select_viral_clips(
         transcript,
         metadata,
-        Settings(GEMINI_API_KEY="", DRY_RUN=True),
+        Settings(_env_file=None, GEMINI_API_KEY="", GROQ_API_KEY="", DRY_RUN=True),
         max_clips=2,
         warnings_out=sel_warnings,
     )
     assert len(heuristic) == 2
-    assert len(sel_warnings) == 1 and "GEMINI_API_KEY" in sel_warnings[0]
+    assert len(sel_warnings) == 1 and "API_KEY" in sel_warnings[0]
     for clip in heuristic:
         assert 35.0 <= clip.duration <= 120.0
         assert 0.0 <= clip.start < clip.end <= transcript.duration
@@ -494,7 +504,13 @@ def test_select_viral_clips_gemini_validation_and_heuristic_fallback() -> None:
         failed_fallback = select_viral_clips(
             transcript,
             metadata,
-            Settings(_env_file=None, GEMINI_API_KEY="gem_test_key", GROQ_API_KEY="", DRY_RUN=True),
+            Settings(
+                _env_file=None,
+                LLM_PRIMARY_PROVIDER="gemini",
+                GEMINI_API_KEY="gem_test_key",
+                GROQ_API_KEY="",
+                DRY_RUN=True,
+            ),
             max_clips=2,
             client=client,
             warnings_out=fail_warnings,
@@ -502,12 +518,13 @@ def test_select_viral_clips_gemini_validation_and_heuristic_fallback() -> None:
         )
     assert len(failed_fallback) >= 1
     assert len(fail_warnings) == 1 and "failed" in fail_warnings[0].lower()
-    # 3 models x 4 retries each = 12 backoff sleeps
-    assert len(recorded_sleeps) == 12
+    # 2 Gemini models (gemini-3.5-flash-lite, gemini-3.8-flash) x 4 retries each = 8 backoff sleeps
+    assert len(recorded_sleeps) == 8
 
     # Short video (< min_duration 35s) yields empty list cleanly
     short_tx = transcript.model_copy(update={"duration": 25.0, "segments": []})
-    assert select_viral_clips(short_tx, metadata, Settings(GEMINI_API_KEY="", DRY_RUN=True)) == []
+    short_settings = Settings(_env_file=None, GEMINI_API_KEY="", GROQ_API_KEY="", DRY_RUN=True)
+    assert select_viral_clips(short_tx, metadata, short_settings) == []
 
 
 def test_long_vod_window_chunking_and_auto_scaling() -> None:
@@ -583,7 +600,13 @@ def test_long_vod_window_chunking_and_auto_scaling() -> None:
             json={"candidates": [{"content": {"parts": [{"text": json.dumps({"clips": clips})}]}}]},
         )
 
-    settings = Settings(GEMINI_API_KEY="gem_long_key", DRY_RUN=True)
+    settings = Settings(
+        _env_file=None,
+        LLM_PRIMARY_PROVIDER="gemini",
+        GEMINI_API_KEY="gem_long_key",
+        GROQ_API_KEY="",
+        DRY_RUN=True,
+    )
     window_sleeps: list[float] = []
     with httpx.Client(transport=httpx.MockTransport(window_handler)) as client:
         selected = select_viral_clips(
@@ -927,16 +950,41 @@ def test_groq_429_retry_after_and_model_switch_and_pass2_align(tmp_path: Path) -
     assert any("falling back to shifted YouTube captions" in w for w in align_warnings)
 
 
-def test_gemini_503_429_retries_and_fallback_models() -> None:
+def test_gemini_503_429_retries_and_fallback_models(tmp_path: Path) -> None:
     default_settings = Settings(_env_file=None)
-    assert default_settings.GEMINI_FALLBACK_MODELS == ["gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    assert default_settings.LLM_PRIMARY_PROVIDER == "groq"
+    assert default_settings.GROQ_MODEL == "llama-3.3-70b-versatile"
+    assert default_settings.GROQ_FALLBACK_MODELS == [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "llama-3.1-8b-instant",
+    ]
+    assert default_settings.GEMINI_MODEL == "gemini-3.5-flash-lite"
+    assert default_settings.GEMINI_FALLBACK_MODELS == ["gemini-3.8-flash"]
     assert default_settings.GEMINI_MAX_RETRIES == 4
     assert default_settings.GEMINI_RETRY_DELAYS == (2.0, 5.0, 12.0, 25.0)
+    csv_groq_models = "meta-llama/llama-4-scout-17b-16e-instruct, llama-3.1-8b-instant"
     csv_settings = Settings(
         _env_file=None,
-        GEMINI_FALLBACK_MODELS="gemini-2.5-flash-lite, gemini-2.0-flash",  # type: ignore[arg-type]
+        GEMINI_FALLBACK_MODELS="gemini-3.5-flash-lite, gemini-3.8-flash",  # type: ignore[arg-type]
+        GROQ_FALLBACK_MODELS=csv_groq_models,  # type: ignore[arg-type]
     )
-    assert csv_settings.GEMINI_FALLBACK_MODELS == ["gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    assert csv_settings.GEMINI_FALLBACK_MODELS == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    assert csv_settings.GROQ_FALLBACK_MODELS == [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "llama-3.1-8b-instant",
+    ]
+    env_file = tmp_path / ".env.csv_test"
+    env_file.write_text(
+        "GROQ_FALLBACK_MODELS=meta-llama/llama-4-scout-17b-16e-instruct,llama-3.1-8b-instant\n"
+        'GEMINI_FALLBACK_MODELS=["gemini-3.8-flash", "gemini-3.5-flash-lite"]\n',
+        encoding="utf-8",
+    )
+    env_settings = Settings(_env_file=env_file)
+    assert env_settings.GROQ_FALLBACK_MODELS == [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "llama-3.1-8b-instant",
+    ]
+    assert env_settings.GEMINI_FALLBACK_MODELS == ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
     transcript = TranscriptResult(
         language="en",
@@ -956,11 +1004,11 @@ def test_gemini_503_429_retries_and_fallback_models() -> None:
         path = request.url.path
         model = path.split("/models/")[1].split(":")[0]
         called_models.append(model)
-        # Primary gemini-2.5-flash returns 503 across initial + 4 retries (5 calls).
-        if model == "gemini-2.5-flash":
+        # Primary gemini-3.5-flash-lite returns 503 across initial + 4 retries (5 calls).
+        if model == "gemini-3.5-flash-lite":
             return httpx.Response(503, json={"error": "Model experiencing high demand"})
-        # First fallback gemini-2.5-flash-lite hits 429 once, then succeeds on retry!
-        if model == "gemini-2.5-flash-lite" and called_models.count("gemini-2.5-flash-lite") == 1:
+        # Fallback gemini-3.8-flash hits transient 429 once, then succeeds on retry!
+        if model == "gemini-3.8-flash" and called_models.count("gemini-3.8-flash") == 1:
             return httpx.Response(429, headers={"Retry-After": "4.0"}, json={"error": "rate limit"})
         return httpx.Response(
             200,
@@ -997,8 +1045,10 @@ def test_gemini_503_429_retries_and_fallback_models() -> None:
 
     settings = Settings(
         _env_file=None,
+        LLM_PRIMARY_PROVIDER="gemini",
         GEMINI_API_KEY="gem_retry_test",
-        GEMINI_MODEL="gemini-2.5-flash",
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_FALLBACK_MODELS=["gemini-3.8-flash"],
         GROQ_API_KEY="",
         DRY_RUN=False,
     )
@@ -1017,13 +1067,13 @@ def test_gemini_503_429_retries_and_fallback_models() -> None:
     assert len(clips) == 1
     assert clips[0].title == "Crazy GTA 6 Reaction"
     assert called_models == [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash",
     ]
     # 4 backoff+jitter sleeps (~2s, ~5s, ~12s, ~25s) + 1 Retry-After (>=4.0s) sleep
     assert len(sleeps) == 5
@@ -1032,7 +1082,7 @@ def test_gemini_503_429_retries_and_fallback_models() -> None:
     assert 10.2 <= sleeps[2] <= 13.8
     assert 21.25 <= sleeps[3] <= 28.75
     assert sleeps[4] >= 4.0
-    assert len(warnings_out) == 1 and "gemini-2.5-flash-lite" in warnings_out[0]
+    assert len(warnings_out) == 1 and "gemini-3.8-flash" in warnings_out[0]
 
 
 def test_gemini_all_models_unavailable_falls_back_to_groq_llm() -> None:
@@ -1057,10 +1107,9 @@ def test_gemini_all_models_unavailable_falls_back_to_groq_llm() -> None:
         if "/models/" in url_str:
             model = request.url.path.split("/models/")[1].split(":")[0]
             call_log.append(("gemini", model))
-            # Simulate mixed 503/504/429 outages across all Gemini models on window 0,
-            # while window 1 recovers on gemini-2.5-flash after one 503!
-            if len([c for c in call_log if c[0] == "gemini"]) <= 15:
-                status = 504 if model == "gemini-2.0-flash" else 503
+            # Exhaust both Gemini models on window 0 (5 calls each = 10), then recover on window 1!
+            if len([c for c in call_log if c[0] == "gemini"]) <= 10:
+                status = 504 if model == "gemini-3.8-flash" else 503
                 return httpx.Response(status, json={"error": "UNAVAILABLE: high demand"})
             return httpx.Response(
                 200,
@@ -1128,11 +1177,12 @@ def test_gemini_all_models_unavailable_falls_back_to_groq_llm() -> None:
 
     settings = Settings(
         _env_file=None,
+        LLM_PRIMARY_PROVIDER="gemini",
         GEMINI_API_KEY="gem_down_key",
-        GEMINI_MODEL="gemini-2.5-flash",
-        GEMINI_FALLBACK_MODELS=["gemini-2.5-flash-lite", "gemini-2.0-flash"],
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_FALLBACK_MODELS=["gemini-3.8-flash"],
         GROQ_API_KEY="gsk_selector_backup",
-        GROQ_SELECTOR_MODEL="llama-3.3-70b-versatile",
+        GROQ_MODEL="llama-3.3-70b-versatile",
         DRY_RUN=False,
     )
     warnings_out: list[str] = []
@@ -1151,6 +1201,218 @@ def test_gemini_all_models_unavailable_falls_back_to_groq_llm() -> None:
     titles = {c.title for c in clips}
     assert titles == {"Opening Clutch Save", "Comeback Finale"}
     assert ("groq", "llama-3.3-70b-versatile") in call_log
-    assert any("Groq fallback LLM 'llama-3.3-70b-versatile'" in w for w in warnings_out)
-    # 1.5s inter-window pacing delay present before window 2
+    assert any("llama-3.3-70b-versatile" in w for w in warnings_out)
     assert 1.5 in sleeps
+
+
+def test_groq_primary_routing_with_fallback_and_gemini_backup() -> None:
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=55.0, text="Groq window one clutch!"),
+        TranscriptSegment(id=1, start=1400.0, end=1460.0, text="Backup Gemini window two comeback!"),
+    ]
+    transcript = TranscriptResult(
+        language="en",
+        duration=2000.0,
+        text="Groq window one clutch! Backup Gemini window two comeback!",
+        segments=segments,
+    )
+    metadata = {"title": "Ranked Stream", "uploader": "TenZ", "game": "Valorant"}
+
+    call_log: list[tuple[str, str]] = []
+    sleeps: list[float] = []
+    win_tracker = {"win": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str.endswith("/chat/completions"):
+            body = json.loads(request.read().decode("utf-8"))
+            model = body["model"]
+            call_log.append(("groq", model))
+            if win_tracker["win"] == 0:
+                # Primary Groq hits 503 once; second Groq model succeeds cleanly!
+                if model == "llama-3.3-70b-versatile":
+                    return httpx.Response(503, json={"error": "Groq transient busy"})
+                win_tracker["win"] = 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "clips": [
+                                                {
+                                                    "title": "Groq Scout Clutch",
+                                                    "hook": "Groq clutch!",
+                                                    "start": 0.0,
+                                                    "end": 55.0,
+                                                    "viral_score": 95.0,
+                                                    "reason": "Handled by Groq fallback model",
+                                                    "tags": ["valorant"],
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+            # Window 2: all Groq models return 503 -> falls back to Gemini primary
+            return httpx.Response(503, json={"error": "All Groq busy"})
+
+        model = request.url.path.split("/models/")[1].split(":")[0]
+        call_log.append(("gemini", model))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "clips": [
+                                                {
+                                                    "title": "Gemini Backup Comeback",
+                                                    "hook": "Comeback!",
+                                                    "start": 1400.0,
+                                                    "end": 1460.0,
+                                                    "viral_score": 92.0,
+                                                    "reason": "Rescued by Gemini backup",
+                                                    "tags": ["valorant"],
+                                                }
+                                            ]
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        LLM_PRIMARY_PROVIDER="groq",
+        GROQ_API_KEY="gsk_primary_key",
+        GEMINI_API_KEY="gem_backup_key",
+        GEMINI_MAX_RETRIES=1,
+        GEMINI_RETRY_DELAYS=(0.1,),
+        DRY_RUN=False,
+    )
+    warnings_out: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        clips = select_viral_clips(
+            transcript,
+            metadata,
+            settings,
+            max_clips=4,
+            client=client,
+            warnings_out=warnings_out,
+            sleep_fn=sleeps.append,
+        )
+
+    assert len(clips) == 2
+    assert {c.title for c in clips} == {"Groq Scout Clutch", "Gemini Backup Comeback"}
+    # Groq ran BEFORE Gemini on window 1
+    assert call_log[0] == ("groq", "llama-3.3-70b-versatile")
+    assert ("groq", "meta-llama/llama-4-scout-17b-16e-instruct") in call_log
+    assert ("gemini", "gemini-3.5-flash-lite") in call_log
+    assert len(warnings_out) >= 1
+
+
+def test_circuit_breaker_disables_404_and_daily_quota_429_across_windows() -> None:
+    segments = [
+        TranscriptSegment(id=0, start=0.0, end=55.0, text="Window one high energy reaction!"),
+        TranscriptSegment(id=1, start=1400.0, end=1460.0, text="Window two insane clutch!"),
+    ]
+    transcript = TranscriptResult(
+        language="en",
+        duration=2000.0,
+        text="Window one high energy reaction! Window two insane clutch!",
+        segments=segments,
+    )
+    metadata = {"title": "2h Ranked", "uploader": "Speed", "game": "GTA 6"}
+
+    call_counts: dict[str, int] = {}
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/models/" in url_str:
+            model = request.url.path.split("/models/")[1].split(":")[0]
+            call_counts[model] = call_counts.get(model, 0) + 1
+            if model == "gemini-3.5-flash-lite":
+                return httpx.Response(404, json={"error": "models/gemini-3.5-flash-lite is not found"})
+            return httpx.Response(
+                429,
+                json={"error": "Quota exceeded for free_tier_requests per day (RPD limit reached)"},
+            )
+
+        body = json.loads(request.read().decode("utf-8"))
+        model = body["model"]
+        call_counts[model] = call_counts.get(model, 0) + 1
+        if model == "llama-3.3-70b-versatile":
+            return httpx.Response(429, json={"error": "Rate limit reached: tokens per day (TPD) exceeded"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "clips": [
+                                        {
+                                            "title": f"Clip via {model}",
+                                            "hook": "Look!",
+                                            "start": 0.0 if call_counts[model] == 1 else 1400.0,
+                                            "end": 55.0 if call_counts[model] == 1 else 1460.0,
+                                            "viral_score": 91.0,
+                                            "reason": "Circuit breaker skipped dead models cleanly",
+                                            "tags": ["gta6"],
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        LLM_PRIMARY_PROVIDER="gemini",
+        GEMINI_API_KEY="gem_key",
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_FALLBACK_MODELS=["gemini-3.8-flash"],
+        GROQ_API_KEY="gsk_key",
+        GROQ_MODEL="llama-3.3-70b-versatile",
+        GROQ_FALLBACK_MODELS=["meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.1-8b-instant"],
+        GEMINI_MAX_RETRIES=4,
+        DRY_RUN=False,
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        clips = select_viral_clips(
+            transcript,
+            metadata,
+            settings,
+            max_clips=4,
+            client=client,
+            sleep_fn=sleeps.append,
+        )
+
+    assert len(clips) == 2
+    # Each 404 / daily-quota-429 model called ONCE total across BOTH windows (0 retries & skipped on window 2)!
+    assert call_counts["gemini-3.5-flash-lite"] == 1
+    assert call_counts["gemini-3.8-flash"] == 1
+    assert call_counts["llama-3.3-70b-versatile"] == 1
+    # Working fallback model handled both windows cleanly
+    assert call_counts["meta-llama/llama-4-scout-17b-16e-instruct"] == 2
+    # Zero retry backoff sleeps occurred (only the single 1.5s inter-window pacing delay)
+    assert sleeps == [1.5]

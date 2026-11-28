@@ -117,6 +117,7 @@ def create_app(
             "delete_after_publish": cfg.DELETE_AFTER_PUBLISH,
             "publish_min_delay_minutes": cfg.PUBLISH_MIN_DELAY_MINUTES,
             "publish_max_delay_minutes": cfg.PUBLISH_MAX_DELAY_MINUTES,
+            "llm_primary_provider": cfg.LLM_PRIMARY_PROVIDER,
             "zernio_api_url": cfg.ZERNIO_API_URL,
             "has_groq_key": bool(cfg.GROQ_API_KEY.strip()),
             "has_gemini_key": bool(cfg.GEMINI_API_KEY.strip()),

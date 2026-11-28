@@ -155,6 +155,7 @@ def test_health_and_config_do_not_expose_secrets(tmp_path: Path) -> None:
             "delete_after_publish",
             "publish_min_delay_minutes",
             "publish_max_delay_minutes",
+            "llm_primary_provider",
             "zernio_api_url",
             "has_groq_key",
             "has_gemini_key",
@@ -165,6 +166,7 @@ def test_health_and_config_do_not_expose_secrets(tmp_path: Path) -> None:
         }
         assert c_data["publish_min_delay_minutes"] == 30
         assert c_data["publish_max_delay_minutes"] == 120
+        assert c_data["llm_primary_provider"] == "groq"
         assert c_data["has_groq_key"] is True
         assert c_data["has_gemini_key"] is True
         assert c_data["has_zernio_key"] is True
