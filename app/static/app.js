@@ -57,6 +57,7 @@ const el = {
   formFeedback: document.getElementById("form-feedback"),
   sourceQueueSection: document.getElementById("source-queue-section"),
   sourceQueueCount: document.getElementById("source-queue-count"),
+  clearFinishedSourcesBtn: document.getElementById("clear-finished-sources-btn"),
   sourceQueueList: document.getElementById("source-queue-list"),
   jobMonitor: document.getElementById("job-monitor"),
   activeJobId: document.getElementById("active-job-id"),
@@ -413,32 +414,41 @@ function updateFastPolling() {
   }
 }
 
-async function loadSourceQueue() {
-  const items = await apiJson("/api/source-queue");
-  state.sourceQueue = items;
-
+function renderSourceQueue() {
+  const items = state.sourceQueue || [];
   if (!items.length) {
     el.sourceQueueSection.classList.add("hidden");
-    updateFastPolling();
+    if (el.clearFinishedSourcesBtn) {
+      el.clearFinishedSourcesBtn.disabled = true;
+    }
     return;
   }
 
   el.sourceQueueSection.classList.remove("hidden");
   el.sourceQueueCount.textContent = `${items.length} ${items.length === 1 ? "link" : "links"}`;
+  if (el.clearFinishedSourcesBtn) {
+    const hasFinished = items.some((entry) => entry.status === "completed" || entry.status === "failed");
+    el.clearFinishedSourcesBtn.disabled = !hasFinished;
+  }
+
   el.sourceQueueList.innerHTML = items
     .map((entry) => {
-      const jobBadge = entry.job_id
-        ? `<button type="button" class="btn btn-ghost btn-sm select-source-job-btn" data-job-id="${escapeHtml(entry.job_id)}">${escapeHtml(entry.job_id)}</button>`
+      const hasJob = Boolean(entry.job_id);
+      const isSelected = hasJob && entry.job_id === state.activeJobId;
+      const rowClasses = ["source-queue-row"];
+      if (hasJob) rowClasses.push("is-clickable");
+      if (isSelected) rowClasses.push("is-selected");
+      const rowAttrs = hasJob
+        ? `data-job-id="${escapeHtml(entry.job_id)}" role="button" tabindex="0"`
         : "";
-      const errNote = entry.error
-        ? `<span class="mono" style="color:#fca5a5">${escapeHtml(entry.error)}</span>`
+      const jobBadge = hasJob
+        ? `<span class="source-job-pill">${escapeHtml(entry.job_id)}</span>`
         : "";
       return `
-        <div class="source-queue-row">
+        <div class="${rowClasses.join(" ")}" ${rowAttrs}>
           <span class="mono">#${escapeHtml(entry.position)}</span>
-          <span class="source-queue-url">${escapeHtml(entry.url)}</span>
+          <span class="source-queue-url" title="${escapeHtml(entry.url)}">${escapeHtml(entry.url)}</span>
           <div class="source-queue-meta">
-            ${errNote}
             ${jobBadge}
             <span class="status-pill status-${escapeHtml(entry.status)}">${escapeHtml(entry.status)}</span>
           </div>
@@ -446,7 +456,12 @@ async function loadSourceQueue() {
       `;
     })
     .join("");
+}
 
+async function loadSourceQueue() {
+  const items = await apiJson("/api/source-queue");
+  state.sourceQueue = items;
+  renderSourceQueue();
   updateFastPolling();
 }
 
@@ -456,6 +471,7 @@ async function loadJobs() {
 
   if (!jobs.length) {
     el.jobMonitor.classList.add("hidden");
+    renderSourceQueue();
     updateFastPolling();
     return;
   }
@@ -474,6 +490,7 @@ async function loadJobs() {
 
   const active = jobs.find((j) => j.job_id === state.activeJobId) || jobs[0];
   renderActiveJob(active);
+  renderSourceQueue();
   updateFastPolling();
 }
 
@@ -1092,21 +1109,62 @@ el.fileUploadInput.addEventListener("change", async (event) => {
   }
 });
 
-el.sourceQueueList.addEventListener("click", (event) => {
-  const btn = event.target.closest(".select-source-job-btn");
-  if (!btn) return;
-  const jobId = btn.getAttribute("data-job-id");
+function selectJobById(jobId, { scrollToMonitor = false } = {}) {
   if (!jobId) return;
   state.activeJobId = jobId;
-  el.jobSelect.value = jobId;
+  if (el.jobSelect) {
+    el.jobSelect.value = jobId;
+  }
+  renderSourceQueue();
   const active = state.jobs.find((j) => j.job_id === jobId);
-  renderActiveJob(active);
+  if (active) {
+    renderActiveJob(active);
+  } else {
+    loadJobs().catch(() => {});
+  }
+  if (scrollToMonitor && el.jobMonitor) {
+    el.jobMonitor.classList.remove("hidden");
+    el.jobMonitor.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+el.sourceQueueList.addEventListener("click", (event) => {
+  const row = event.target.closest(".source-queue-row[data-job-id]");
+  if (!row) return;
+  selectJobById(row.getAttribute("data-job-id"), { scrollToMonitor: true });
 });
 
+el.sourceQueueList.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target.closest(".source-queue-row[data-job-id]");
+  if (!row) return;
+  event.preventDefault();
+  selectJobById(row.getAttribute("data-job-id"), { scrollToMonitor: true });
+});
+
+if (el.clearFinishedSourcesBtn) {
+  el.clearFinishedSourcesBtn.addEventListener("click", async () => {
+    el.clearFinishedSourcesBtn.disabled = true;
+    try {
+      const result = await apiJson("/api/source-queue/clear-finished", { method: "POST" });
+      await loadSourceQueue();
+      const cleared = Number(result && result.cleared ? result.cleared : 0);
+      setFeedback(
+        el.formFeedback,
+        cleared > 0
+          ? `Cleared ${cleared} finished ${cleared === 1 ? "entry" : "entries"} from Input Link Queue.`
+          : "No finished entries to clear.",
+      );
+    } catch (err) {
+      setFeedback(el.formFeedback, `Failed to clear finished queue entries: ${err.message}`, true);
+    } finally {
+      renderSourceQueue();
+    }
+  });
+}
+
 el.jobSelect.addEventListener("change", () => {
-  state.activeJobId = el.jobSelect.value;
-  const active = state.jobs.find((j) => j.job_id === state.activeJobId);
-  renderActiveJob(active);
+  selectJobById(el.jobSelect.value, { scrollToMonitor: false });
 });
 
 el.refreshClipsBtn.addEventListener("click", () => {

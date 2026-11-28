@@ -111,11 +111,16 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         css_resp = client.get("/static/styles.css")
         assert css_resp.status_code == 200
         assert ".clip-card" in css_resp.text
+        assert ".source-queue-row.is-selected" in css_resp.text
+        assert ".source-job-pill" in css_resp.text
 
         js_resp = client.get("/static/app.js")
         assert js_resp.status_code == 200
         assert "/api/jobs" in js_resp.text
         assert "/api/analytics/best-times" in js_resp.text
+        assert "/api/source-queue/clear-finished" in js_resp.text
+        assert "selectJobById" in js_resp.text
+        assert "clear-finished-sources-btn" in index_resp.text
 
         favicon_resp = client.get("/favicon.ico")
         assert favicon_resp.status_code == 204
@@ -1626,3 +1631,81 @@ def test_youtube_source_dedup_skips_existing_clips_across_tracking_params(
     with svc_reloaded._lock:
         svc_reloaded._jobs[crashed_job.job_id] = crashed_job
     assert svc_reloaded.has_overlapping_clip("yt:dQw4w9WgXcQ", 242.0, 268.0, dry_run=False) is True
+
+
+def test_clear_finished_source_queue_preserves_active_and_history(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(_make_settings(tmp_path))
+    svc = app.state.service
+    # Prevent background workers from reconciling/processing dummy URLs during deterministic queue assertions.
+    monkeypatch.setattr(svc, "start_background_workers", lambda **kw: None)
+    monkeypatch.setattr(svc, "stop_background_workers", lambda: None)
+
+    queued_items = svc.queue.enqueue_sources(
+        [
+            "https://youtube.com/watch?v=done1",
+            "https://youtube.com/watch?v=fail1",
+            "https://youtube.com/watch?v=proc1",
+            "https://youtube.com/watch?v=wait1",
+        ]
+    )
+    svc.queue.update_source_status(
+        queued_items[0].id,
+        status="completed",
+        job_id="job_done1",
+    )
+    svc.queue.update_source_status(
+        queued_items[1].id,
+        status="failed",
+        job_id="job_fail1",
+        error="Full multi-line error detail that only shows in active monitor",
+    )
+    svc.queue.update_source_status(
+        queued_items[2].id,
+        status="processing",
+        job_id="job_proc1",
+    )
+
+    svc._save_job(
+        PipelineJobStatus(
+            job_id="job_done1",
+            source="https://youtube.com/watch?v=done1",
+            stage="queue",
+            status="completed",
+            dry_run=True,
+        )
+    )
+    pub_item = svc.queue.enqueue(
+        clip_id="clip_keep_1",
+        pipeline_job_id="job_done1",
+        video_path=str(tmp_path / "output" / "keep.mp4"),
+        title="Kept Clip",
+        caption="Kept Clip",
+        platforms=["tiktok"],
+        dry_run=True,
+    )
+
+    with TestClient(app) as client:
+        before = client.get("/api/source-queue").json()
+        assert len(before) == 4
+
+        clear_resp = client.post("/api/source-queue/clear-finished")
+        assert clear_resp.status_code == 200
+        clear_data = clear_resp.json()
+        assert clear_data["cleared"] == 2
+        assert clear_data["remaining"] == 2
+
+        after = client.get("/api/source-queue").json()
+        assert [item["url"] for item in after] == [
+            "https://youtube.com/watch?v=proc1",
+            "https://youtube.com/watch?v=wait1",
+        ]
+        assert [item["status"] for item in after] == ["processing", "queued"]
+
+        # Calling DELETE alias on empty finished set succeeds idempotently with cleared == 0.
+        del_resp = client.delete("/api/source-queue/finished")
+        assert del_resp.status_code == 200
+        assert del_resp.json() == {"cleared": 0, "remaining": 2}
+
+        # Job & publish queue history must remain completely intact.
+        assert [j["job_id"] for j in client.get("/api/jobs").json()] == ["job_done1"]
+        assert [q["job_id"] for q in client.get("/api/queue").json()] == [pub_item.job_id]

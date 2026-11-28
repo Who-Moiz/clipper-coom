@@ -198,6 +198,14 @@ def create_app(
     ) -> list[SourceQueueItem]:
         return _get_service(request).enqueue_source_links(payload)
 
+    @application.post("/api/source-queue/clear-finished")
+    @application.delete("/api/source-queue/finished")
+    def clear_finished_source_queue(request: Request) -> dict[str, int]:
+        svc = _get_service(request)
+        cleared = svc.clear_finished_source_queue()
+        remaining = len(svc.list_source_queue())
+        return {"cleared": cleared, "remaining": remaining}
+
     @application.get("/clips/{asset_path:path}")
     def serve_clip_asset(asset_path: str, request: Request) -> FileResponse:
         svc = _get_service(request)

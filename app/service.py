@@ -1018,6 +1018,10 @@ class PipelineService:
         """List queued, active, and processed source links in FIFO position order."""
         return self.queue.list_sources(limit=limit)
 
+    def clear_finished_source_queue(self) -> int:
+        """Remove completed and failed entries from the sequential input link queue."""
+        return self.queue.clear_finished_sources()
+
     def process_next_source_link(self) -> SourceQueueItem | None:
         """Claim and execute strictly ONE queued source link synchronously through the pipeline."""
         claimed = self.queue.claim_next_source()

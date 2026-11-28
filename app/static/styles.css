@@ -199,19 +199,43 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 9px 12px;
+  gap: 10px;
+  flex-wrap: nowrap;
+  padding: 8px 12px;
   border-radius: 10px;
   background: var(--surface-elevated);
   border: 1px solid var(--border);
   font-size: 0.83rem;
 }
 
+.source-queue-row.is-clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.source-queue-row.is-clickable:hover {
+  border-color: var(--border-bright);
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.source-queue-row.is-clickable:focus-visible {
+  outline: none;
+  border-color: var(--accent-hover);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+.source-queue-row.is-selected {
+  border-color: rgba(34, 211, 238, 0.55);
+  background: rgba(34, 211, 238, 0.08);
+  box-shadow: inset 3px 0 0 var(--cyan);
+}
+
 .source-queue-url {
-  flex: 1 1 280px;
+  flex: 1 1 0;
   min-width: 0;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: var(--font-mono);
   font-size: 0.78rem;
 }
@@ -220,6 +244,19 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
+}
+
+.source-job-pill {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid var(--border-bright);
+  color: var(--text);
+  white-space: nowrap;
 }
 
 .textarea-input {

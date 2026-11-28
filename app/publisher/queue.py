@@ -1472,3 +1472,18 @@ class PublishQueue:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    def clear_finished_sources(self) -> int:
+        """Delete completed and failed rows from source_queue while keeping active/queued items untouched."""
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(
+                    "DELETE FROM source_queue WHERE status IN ('completed', 'failed')"
+                )
+                deleted = int(cursor.rowcount)
+                conn.execute("COMMIT")
+                return deleted
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
