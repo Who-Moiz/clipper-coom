@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#090b10">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Clipper Coom">
+  <title>Clipper Coom // 9:16 Viral Shorts Studio</title>
+  <link rel="manifest" href="/static/manifest.json">
+  <link rel="apple-touch-icon" href="/static/icon.svg">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2">
+            <rect x="7" y="2" width="10" height="20" rx="2.5"></rect>
+            <polygon points="10.5,9.5 15.5,12 10.5,14.5" fill="currentColor" stroke="none"></polygon>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">CLIPPER COOM <span class="brand-tag">9:16 STUDIO</span></div>
+          <div class="brand-sub">Long-Form &rarr; 9:16 Split-Screen Shorts &amp; Zernio Publisher</div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Primary views">
+        <a href="/" id="nav-dashboard" class="nav-tab active" data-route="dashboard">Dashboard</a>
+        <a href="/published" id="nav-published" class="nav-tab" data-route="published">
+          Published History
+          <span id="published-nav-badge" class="nav-badge hidden">0</span>
+        </a>
+        <a href="/analytics" id="nav-analytics" class="nav-tab" data-route="analytics">Analytics</a>
+      </nav>
+
+      <div class="status-cluster">
+        <div id="dry-run-badge" class="pill pill-safe" title="Safe mode prevents outbound social publishing">
+          <span class="dot"></span>
+          <span id="dry-run-label">DRY_RUN: ACTIVE</span>
+        </div>
+        <div id="drip-status-badge" class="pill pill-muted" title="Next automated 1-by-1 drip publish countdown">
+          <span id="drip-status-label">Scheduler: Ready</span>
+        </div>
+        <div id="encoder-badge" class="pill pill-muted">
+          <span id="encoder-label">Encoder: Checking...</span>
+        </div>
+        <div id="health-badge" class="pill pill-muted">
+          <span id="health-label">API: Connecting...</span>
+        </div>
+      </div>
+    </header>
+
+    <section id="quota-pause-banner" class="quota-banner hidden" role="alert">
+      <div class="quota-banner-text">
+        <strong id="quota-banner-title">Publishing Paused (Quota Reached)</strong>
+        <div id="quota-banner-detail" class="quota-banner-detail"></div>
+      </div>
+      <button id="resume-publishing-btn" type="button" class="btn btn-primary">
+        Resume Publishing
+      </button>
+    </section>
+
+    <main id="view-dashboard" class="main-grid">
+      <section class="panel submit-panel" aria-labelledby="submit-heading">
+        <div class="panel-header">
+          <div>
+            <h1 id="submit-heading">New Clipping Pipeline</h1>
+            <p class="panel-subtitle">Paste one or more stream URLs (1 per line) or local video paths to queue sequential processing and dual-Zernio 1-by-1 drip publishing.</p>
+          </div>
+        </div>
+
+        <form id="job-form" class="job-form">
+          <div class="input-row">
+            <div class="field field-grow">
+              <label for="source-input">Video URL(s) or Local Path(s) &mdash; 1 per line (FIFO Link Queue)</label>
+              <textarea
+                id="source-input"
+                name="source"
+                rows="3"
+                class="textarea-input"
+                placeholder="https://youtube.com/watch?v=...&#10;https://youtube.com/live/...&#10;C:\videos\vod.mp4"
+                required
+                autocomplete="off"
+              ></textarea>
+            </div>
+
+            <div class="field field-mode">
+              <label for="clip-mode-select">Clip Count</label>
+              <select id="clip-mode-select" class="select-input">
+                <option value="auto" selected>Auto (Scale by Duration)</option>
+                <option value="manual">Manual (1&ndash;100)</option>
+              </select>
+            </div>
+
+            <div class="field field-small">
+              <label for="max-clips-input">Manual Max</label>
+              <input id="max-clips-input" name="max_clips" type="number" min="1" max="100" value="5" disabled>
+            </div>
+          </div>
+
+          <div id="config-warning-banner" class="warning-banner hidden" role="alert"></div>
+
+          <div class="controls-row">
+            <div class="toggles-group">
+              <label class="toggle-chip">
+                <input id="dry-run-toggle" type="checkbox" checked>
+                <span>Dry Run (No Live Zernio Upload)</span>
+              </label>
+              <label class="toggle-chip">
+                <input id="prefer-qsv-toggle" type="checkbox" checked>
+                <span>Prefer Intel QSV (h264_qsv)</span>
+              </label>
+              <label class="upload-btn" for="file-upload-input">
+                <input id="file-upload-input" type="file" accept="video/*" hidden>
+                <span>Upload Local Video</span>
+              </label>
+            </div>
+
+            <button id="submit-job-btn" type="submit" class="btn btn-primary">
+              Queue &amp; Generate Clips
+            </button>
+          </div>
+          <div id="form-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+        </form>
+
+        <div id="source-queue-section" class="source-queue-section hidden">
+          <div class="monitor-top">
+            <div>
+              <span class="monitor-kicker">Sequential Multi-Link Queue (FIFO)</span>
+              <div class="monitor-title-row">
+                <strong>Input Link Queue</strong>
+                <span id="source-queue-count" class="count-badge">0 links</span>
+              </div>
+            </div>
+          </div>
+          <div id="source-queue-list" class="source-queue-list"></div>
+        </div>
+
+        <div id="job-monitor" class="job-monitor hidden">
+          <div class="monitor-top">
+            <div>
+              <span class="monitor-kicker">Active Pipeline Run</span>
+              <div class="monitor-title-row">
+                <strong id="active-job-id">-</strong>
+                <span id="active-job-status" class="status-pill">-</span>
+              </div>
+            </div>
+            <div class="job-history-wrap">
+              <label for="job-select" class="sr-only">Select Pipeline Job</label>
+              <select id="job-select" class="select-input"></select>
+            </div>
+          </div>
+
+          <div class="stepper" id="pipeline-stepper">
+            <div class="step" data-stage="ingest"><span>1</span>Ingest</div>
+            <div class="step" data-stage="transcribe"><span>2</span>Transcribe</div>
+            <div class="step" data-stage="select"><span>3</span>Viral AI</div>
+            <div class="step" data-stage="render"><span>4</span>9:16 Render</div>
+            <div class="step" data-stage="queue"><span>5</span>Publish Queue</div>
+          </div>
+
+          <div id="active-job-warnings" class="warning-banner hidden" role="alert"></div>
+          <div id="active-job-error" class="error-banner hidden"></div>
+          <pre id="active-job-logs" class="logs-box"></pre>
+        </div>
+      </section>
+
+      <section class="panel clips-panel" aria-labelledby="clips-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="clips-heading">Generated 9:16 Shorts</h2>
+            <p class="panel-subtitle">1080&times;1920 vertical renders with split-screen / face tracking &amp; burned-in word captions.</p>
+          </div>
+          <div class="panel-actions">
+            <span id="clips-count" class="count-badge">0 clips</span>
+            <button id="refresh-clips-btn" type="button" class="btn btn-ghost">Refresh</button>
+          </div>
+        </div>
+
+        <div id="clips-grid" class="clips-grid">
+          <div class="empty-state">
+            No rendered clips yet. Submit a video URL or local path above to generate vertical shorts.
+          </div>
+        </div>
+      </section>
+
+      <section class="panel queue-panel" aria-labelledby="queue-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="queue-heading">Zernio Publish Queue (Pending Only)</h2>
+            <p class="panel-subtitle">
+              Strict 1-by-1 drip outbox (30&ndash;120 min gaps) with automatic quota pause.
+              <strong id="queue-mode-note">DRY_RUN mode active &mdash; simulated responses only.</strong>
+              <span id="queue-next-schedule" class="schedule-note"></span>
+            </p>
+          </div>
+          <div class="panel-actions">
+            <span id="queue-count" class="count-badge">0 items</span>
+            <button id="process-queue-btn" type="button" class="btn btn-secondary">Publish Next Clip</button>
+            <button id="refresh-queue-btn" type="button" class="btn btn-ghost">Refresh</button>
+          </div>
+        </div>
+
+        <div id="queue-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+        <div class="table-wrap">
+          <table class="queue-table">
+            <thead>
+              <tr>
+                <th>Clip</th>
+                <th>Metadata</th>
+                <th>Caption &amp; Tags</th>
+                <th>Mode</th>
+                <th>Status</th>
+                <th>Attempts</th>
+                <th>Schedule / Error</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="queue-tbody">
+              <tr>
+                <td colspan="8" class="empty-cell">No pending or active publish items.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <main id="view-published" class="main-grid hidden">
+      <section class="panel published-panel" aria-labelledby="published-heading">
+        <div class="panel-header">
+          <div>
+            <h1 id="published-heading">Published History</h1>
+            <p class="panel-subtitle">Completed multi-platform releases across YouTube, Facebook, TikTok, and Instagram (local MP4 files cleaned up after full publish).</p>
+          </div>
+          <div class="panel-actions">
+            <label class="toggle-chip">
+              <input id="include-dry-run-toggle" type="checkbox">
+              <span>Include Dry Run History</span>
+            </label>
+            <span id="published-count" class="count-badge">0 published</span>
+            <button id="refresh-published-btn" type="button" class="btn btn-ghost">Refresh</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="queue-table">
+            <thead>
+              <tr>
+                <th>Clip</th>
+                <th>Creator &amp; Game</th>
+                <th>Published</th>
+                <th>YouTube</th>
+                <th>Facebook</th>
+                <th>TikTok</th>
+                <th>Instagram</th>
+                <th>External ID / Mode</th>
+              </tr>
+            </thead>
+            <tbody id="published-tbody">
+              <tr>
+                <td colspan="8" class="empty-cell">No published clips yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <main id="view-analytics" class="main-grid hidden">
+      <section class="panel analytics-panel" aria-labelledby="analytics-heading">
+        <div class="panel-header">
+          <div>
+            <h1 id="analytics-heading">4-Platform Analytics</h1>
+            <p class="panel-subtitle">
+              Unified views, likes, comments, shares &amp; engagement aggregated across Dual-Zernio accounts.
+              <span id="analytics-meta-note" class="schedule-note"></span>
+            </p>
+          </div>
+          <div class="panel-actions analytics-controls">
+            <select id="analytics-days-select" class="select-input compact-select" aria-label="Analytics date range">
+              <option value="7">Last 7 days</option>
+              <option value="30" selected>Last 30 days</option>
+              <option value="90">Last 90 days</option>
+            </select>
+            <select id="analytics-sort-select" class="select-input compact-select" aria-label="Sort analytics table">
+              <option value="views" selected>Sort: Most Views</option>
+              <option value="likes">Sort: Most Likes</option>
+              <option value="engagement">Sort: Engagement %</option>
+              <option value="date">Sort: Newest</option>
+            </select>
+            <label class="toggle-chip">
+              <input id="analytics-auto-refresh-toggle" type="checkbox">
+              <span>Auto-refresh (60s)</span>
+            </label>
+            <button id="refresh-analytics-btn" type="button" class="btn btn-secondary">Refresh Stats</button>
+          </div>
+        </div>
+
+        <div id="analytics-notices" class="analytics-notices hidden"></div>
+        <div id="analytics-kpi-grid" class="kpi-grid"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="platforms-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="platforms-heading">Platform Breakdown</h2>
+            <p class="panel-subtitle">Per-channel totals for YouTube, Facebook (Secondary Zernio) and TikTok, Instagram (Primary Zernio).</p>
+          </div>
+        </div>
+        <div id="analytics-platform-grid" class="platform-grid"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="analytics-table-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="analytics-table-heading">Per-Clip Performance Across All 4 Platforms</h2>
+            <p class="panel-subtitle">Zernio posts matched back to your rendered SQLite shorts with side-by-side platform stats.</p>
+          </div>
+          <span id="analytics-video-count" class="count-badge">0 videos</span>
+        </div>
+        <div class="table-wrap">
+          <table class="queue-table analytics-table">
+            <thead>
+              <tr>
+                <th>Clip / Post</th>
+                <th>YouTube</th>
+                <th>Facebook</th>
+                <th>TikTok</th>
+                <th>Instagram</th>
+                <th>Combined Total</th>
+              </tr>
+            </thead>
+            <tbody id="analytics-tbody">
+              <tr>
+                <td colspan="6" class="empty-cell">Loading analytics...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

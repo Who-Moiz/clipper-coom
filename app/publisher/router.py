@@ -1,0 +1,444 @@
+"""Multi-platform publisher router across two Zernio accounts and persistent queue worker."""
+
+from __future__ import annotations
+
+import logging
+import random
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Any
+
+from app.config import Settings, get_settings
+from app.models import PublishItem
+from app.publisher.queue import PublishQueue
+from app.publisher.zernio import ZernioClient, ZernioPublishError, is_quota_error_message
+
+logger = logging.getLogger(__name__)
+
+PRIMARY_ZERNIO_PLATFORMS = ("tiktok", "instagram")
+SECONDARY_ZERNIO_PLATFORMS = ("youtube", "facebook")
+DEFAULT_PUBLISH_PLATFORMS = ["youtube", "facebook", "tiktok", "instagram"]
+
+
+class MultiPlatformPublisher:
+    """Route TikTok/Instagram to primary Zernio and YouTube/Facebook to secondary Zernio."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        zernio_client: ZernioClient | None = None,
+        zernio_secondary_client: ZernioClient | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+
+        self.zernio_client = zernio_client or ZernioClient(
+            settings=self.settings,
+            api_key=self.settings.ZERNIO_API_KEY,
+            provider_label="zernio",
+        )
+        self._owns_zernio = zernio_client is None
+
+        self.zernio_secondary_client = zernio_secondary_client or ZernioClient(
+            settings=self.settings,
+            api_key=self.settings.ZERNIO_API_KEY_2,
+            provider_label="zernio_2",
+            youtube_id=self.settings.ZERNIO_YOUTUBE_ID,
+            facebook_id=self.settings.ZERNIO_FACEBOOK_ID,
+        )
+        self._owns_zernio_secondary = zernio_secondary_client is None
+
+    def close(self) -> None:
+        if self._owns_zernio:
+            self.zernio_client.close()
+        if self._owns_zernio_secondary:
+            self.zernio_secondary_client.close()
+
+    def __enter__(self) -> MultiPlatformPublisher:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _run_provider(
+        self,
+        *,
+        item: PublishItem,
+        provider_name: str,
+        targets: list[str],
+        invoke: Callable[[], dict[str, Any]],
+        effective_dry_run: bool,
+        merged_results: dict[str, dict[str, Any]],
+        provider_responses: dict[str, Any],
+    ) -> None:
+        """Execute a Zernio account publish call with strict error isolation."""
+        if not targets:
+            return
+        try:
+            res = invoke()
+            provider_responses[provider_name] = res
+            p_results = res.get("platform_results") or {}
+            fallback_post_id = res.get("post_id") or res.get("external_post_id")
+            for target in targets:
+                if target in p_results:
+                    merged_results[target] = dict(p_results[target])
+                else:
+                    merged_results[target] = {
+                        "provider": provider_name,
+                        "status": "dry_run" if effective_dry_run else "published",
+                        "post_id": fallback_post_id,
+                    }
+        except ZernioPublishError as exc:
+            logger.error("%s provider failed for job %s (%s): %s", provider_name, item.job_id, targets, exc)
+            provider_responses[f"{provider_name}_error"] = str(exc)
+            for target in targets:
+                merged_results[target] = {
+                    "provider": provider_name,
+                    "status": "failed",
+                    "error": str(exc),
+                    "retryable": exc.retryable,
+                    "quota_error": bool(exc.is_quota_error),
+                    "status_code": exc.status_code,
+                }
+        except Exception as exc:
+            logger.exception("Unexpected %s failure for job %s (%s)", provider_name, item.job_id, targets)
+            provider_responses[f"{provider_name}_error"] = str(exc)
+            is_quota = is_quota_error_message(str(exc))
+            for target in targets:
+                merged_results[target] = {
+                    "provider": provider_name,
+                    "status": "failed",
+                    "error": str(exc),
+                    "retryable": is_quota,
+                    "quota_error": is_quota,
+                }
+
+    def publish(self, item: PublishItem) -> dict[str, Any]:
+        """Publish across primary and secondary Zernio accounts with quota detection and error isolation."""
+        requested = [p.strip().lower() for p in (item.platforms or DEFAULT_PUBLISH_PLATFORMS) if p.strip()]
+        if not requested:
+            requested = list(DEFAULT_PUBLISH_PLATFORMS)
+
+        effective_dry_run = bool(self.settings.DRY_RUN or item.dry_run)
+        merged_results: dict[str, dict[str, Any]] = {
+            str(k).strip().lower(): dict(v)
+            for k, v in (item.platform_results or {}).items()
+            if isinstance(v, dict)
+        }
+
+        # Idempotent retry guard: never duplicate-publish a platform already marked published.
+        pending_platforms = [
+            p
+            for p in requested
+            if not (not effective_dry_run and merged_results.get(p, {}).get("status") == "published")
+        ]
+
+        secondary_targets = [p for p in pending_platforms if p in SECONDARY_ZERNIO_PLATFORMS]
+        primary_targets = [p for p in pending_platforms if p in PRIMARY_ZERNIO_PLATFORMS]
+        unknown_targets = [
+            p
+            for p in pending_platforms
+            if p not in SECONDARY_ZERNIO_PLATFORMS and p not in PRIMARY_ZERNIO_PLATFORMS
+        ]
+        for unknown in unknown_targets:
+            merged_results[unknown] = {
+                "provider": "router",
+                "status": "failed",
+                "error": f"Unsupported publish platform: {unknown}",
+                "retryable": False,
+                "quota_error": False,
+            }
+
+        provider_responses: dict[str, Any] = {}
+
+        if secondary_targets:
+            self._run_provider(
+                item=item,
+                provider_name=self.zernio_secondary_client.provider_label,
+                targets=secondary_targets,
+                invoke=lambda: self.zernio_secondary_client.publish(item, platforms=secondary_targets),
+                effective_dry_run=effective_dry_run,
+                merged_results=merged_results,
+                provider_responses=provider_responses,
+            )
+
+        quota_hit_after_secondary = any(
+            merged_results.get(p, {}).get("status") == "failed"
+            and bool(merged_results.get(p, {}).get("quota_error"))
+            for p in secondary_targets
+        )
+
+        if primary_targets and not quota_hit_after_secondary:
+            self._run_provider(
+                item=item,
+                provider_name=self.zernio_client.provider_label,
+                targets=primary_targets,
+                invoke=lambda: self.zernio_client.publish(item, platforms=primary_targets),
+                effective_dry_run=effective_dry_run,
+                merged_results=merged_results,
+                provider_responses=provider_responses,
+            )
+
+        succeeded = [
+            p for p in requested if merged_results.get(p, {}).get("status") in {"published", "dry_run"}
+        ]
+        failed = [p for p in requested if merged_results.get(p, {}).get("status") == "failed"]
+        any_retryable = any(bool(merged_results.get(p, {}).get("retryable")) for p in failed)
+
+        quota_platforms = [
+            p
+            for p in failed
+            if bool(merged_results.get(p, {}).get("quota_error"))
+            or is_quota_error_message(
+                str(merged_results.get(p, {}).get("error") or ""),
+                status_code=merged_results.get(p, {}).get("status_code"),
+            )
+        ]
+        quota_hit = bool(quota_platforms)
+        paused_platform = ", ".join(quota_platforms) if quota_platforms else None
+        quota_reason = (
+            "; ".join(f"{p}: {merged_results[p].get('error')}" for p in quota_platforms)
+            if quota_platforms
+            else None
+        )
+
+        external_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for p in succeeded:
+            pid = str(merged_results[p].get("post_id") or "").strip()
+            provider = str(merged_results[p].get("provider") or p)
+            label = f"{provider}:{pid}" if pid else ""
+            if label and label not in seen_ids:
+                seen_ids.add(label)
+                external_ids.append(label)
+
+        external_post_id = ", ".join(external_ids) if external_ids else None
+        error_summary = (
+            "; ".join(f"{p}: {merged_results[p].get('error')}" for p in failed) if failed else None
+        )
+
+        return {
+            "dry_run": effective_dry_run,
+            "external_post_id": external_post_id,
+            "platforms": requested,
+            "succeeded_platforms": succeeded,
+            "failed_platforms": failed,
+            "partial": bool(succeeded and failed),
+            "all_failed": bool(failed and not succeeded),
+            "retryable": any_retryable,
+            "quota_hit": quota_hit,
+            "quota_platforms": quota_platforms,
+            "paused_platform": paused_platform,
+            "quota_reason": quota_reason,
+            "error_summary": error_summary,
+            "platform_results": merged_results,
+            "providers": provider_responses,
+        }
+
+
+def _extract_result_quota_info(result: dict[str, Any]) -> tuple[bool, str | None, str]:
+    platform_results = result.get("platform_results")
+    if isinstance(platform_results, dict):
+        q_plats = [
+            str(plat)
+            for plat, info in platform_results.items()
+            if isinstance(info, dict)
+            and info.get("status") == "failed"
+            and (
+                bool(info.get("quota_error"))
+                or is_quota_error_message(
+                    str(info.get("error") or ""),
+                    status_code=info.get("status_code"),
+                )
+            )
+        ]
+        if q_plats:
+            reason = "; ".join(
+                f"{p}: {platform_results[p].get('error')}"
+                for p in q_plats
+                if isinstance(platform_results.get(p), dict)
+            )
+            return True, ", ".join(q_plats), reason or "Daily publish quota reached"
+
+    if result.get("quota_hit"):
+        return (
+            True,
+            result.get("paused_platform"),
+            str(result.get("quota_reason") or result.get("error_summary") or "Daily publish quota reached"),
+        )
+
+    err_summary = str(result.get("error_summary") or "")
+    if is_quota_error_message(err_summary):
+        return True, result.get("paused_platform"), err_summary
+
+    return False, None, ""
+
+
+def _resolve_drip_bounds_seconds(
+    client: Any,
+    min_delay_minutes: int | None,
+    max_delay_minutes: int | None,
+) -> tuple[int, int]:
+    client_settings = getattr(client, "settings", None)
+    eff_min = (
+        int(min_delay_minutes)
+        if min_delay_minutes is not None
+        else int(getattr(client_settings, "PUBLISH_MIN_DELAY_MINUTES", 30))
+    )
+    eff_max = (
+        int(max_delay_minutes)
+        if max_delay_minutes is not None
+        else int(getattr(client_settings, "PUBLISH_MAX_DELAY_MINUTES", 120))
+    )
+    low_min = max(0, min(eff_min, eff_max))
+    high_min = max(low_min, max(eff_min, eff_max))
+    return low_min * 60, high_min * 60
+
+
+def process_queue_batch(
+    queue: PublishQueue,
+    client: Any,
+    max_items: int = 1,
+    base_backoff_seconds: float = 5.0,
+    on_item_processed: Callable[[PublishItem], Any] | None = None,
+    *,
+    min_delay_minutes: int | None = None,
+    max_delay_minutes: int | None = None,
+    now: datetime | None = None,
+    delay_fn: Callable[[int, int], int] | None = None,
+) -> list[PublishItem]:
+    """Claim and process strictly ONE due clip per cycle with quota pause & drip scheduling."""
+    if max_items <= 0:
+        return []
+    if queue.get_publisher_state().publish_paused:
+        logger.info("Publish scheduler is paused; skipping queue processing.")
+        return []
+
+    current_now = now if now is not None else datetime.now(timezone.utc)
+    if current_now.tzinfo is None:
+        current_now = current_now.replace(tzinfo=timezone.utc)
+
+    processed: list[PublishItem] = []
+    item = queue.claim_next_due(now=current_now)
+    if item is None:
+        return processed
+
+    quota_paused = False
+    try:
+        result = client.publish(item)
+        if isinstance(result, dict):
+            quota_hit, paused_platform, quota_reason = _extract_result_quota_info(result)
+            if quota_hit:
+                updated, _ = queue.mark_quota_paused(
+                    item.job_id,
+                    error=quota_reason or str(result.get("error_summary") or "Daily publish quota reached"),
+                    platform=paused_platform,
+                    platform_results=dict(result.get("platform_results") or {}),
+                    external_post_id=result.get("external_post_id"),
+                    dry_run=bool(result.get("dry_run", False)),
+                    response_data=result,
+                    now=current_now,
+                )
+                quota_paused = True
+                logger.warning(
+                    "Publish quota reached on %s while processing %s (%s); publishing paused.",
+                    paused_platform or "unknown",
+                    item.job_id,
+                    quota_reason,
+                )
+            elif result.get("all_failed"):
+                updated = queue.mark_failed_or_retry(
+                    item.job_id,
+                    error=str(result.get("error_summary") or "All publish providers failed"),
+                    retryable=bool(result.get("retryable", False)),
+                    base_backoff_seconds=base_backoff_seconds,
+                    now=current_now,
+                    platform_results=result.get("platform_results"),
+                    response_data=result,
+                )
+            elif result.get("partial"):
+                updated = queue.mark_partial(
+                    item.job_id,
+                    external_post_id=result.get("external_post_id"),
+                    error=str(result.get("error_summary") or "Partial publish failure"),
+                    platform_results=dict(result.get("platform_results") or {}),
+                    dry_run=bool(result.get("dry_run", False)),
+                    retryable=bool(result.get("retryable", False)),
+                    base_backoff_seconds=base_backoff_seconds,
+                    response_data=result,
+                    now=current_now,
+                )
+            else:
+                updated = queue.mark_succeeded(
+                    item.job_id,
+                    external_post_id=result.get("external_post_id") or result.get("post_id"),
+                    dry_run=bool(result.get("dry_run", False)),
+                    response_data=result,
+                    platform_results=result.get("platform_results"),
+                    now=current_now,
+                )
+        else:
+            updated = queue.mark_succeeded(
+                item.job_id,
+                external_post_id=None,
+                dry_run=bool(item.dry_run),
+                now=current_now,
+            )
+    except ZernioPublishError as exc:
+        if exc.is_quota_error:
+            updated, _ = queue.mark_quota_paused(
+                item.job_id,
+                error=str(exc),
+                platform=exc.platform,
+                dry_run=bool(item.dry_run),
+                now=current_now,
+            )
+            quota_paused = True
+            logger.warning("Zernio quota error on %s; publishing paused: %s", item.job_id, exc)
+        else:
+            updated = queue.mark_failed_or_retry(
+                item.job_id,
+                error=str(exc),
+                retryable=exc.retryable,
+                base_backoff_seconds=base_backoff_seconds,
+                now=current_now,
+            )
+    except Exception as exc:
+        err_str = str(exc)
+        if is_quota_error_message(err_str):
+            updated, _ = queue.mark_quota_paused(
+                item.job_id,
+                error=err_str,
+                dry_run=bool(item.dry_run),
+                now=current_now,
+            )
+            quota_paused = True
+            logger.warning("Publish quota error on %s; publishing paused: %s", item.job_id, err_str)
+        else:
+            retryable = bool(getattr(exc, "retryable", False))
+            updated = queue.mark_failed_or_retry(
+                item.job_id,
+                error=err_str,
+                retryable=retryable,
+                base_backoff_seconds=base_backoff_seconds,
+                now=current_now,
+            )
+
+    if on_item_processed is not None:
+        on_item_processed(updated)
+
+    if not quota_paused and updated.status == "published":
+        low_sec, high_sec = _resolve_drip_bounds_seconds(client, min_delay_minutes, max_delay_minutes)
+        delay_seconds = delay_fn(low_sec, high_sec) if delay_fn is not None else random.randint(low_sec, high_sec)
+        scheduled_next = queue.schedule_next_pending(delay_seconds, now=current_now)
+        if scheduled_next is not None:
+            logger.info(
+                "Scheduled next clip %s (%s) in %.1f minutes (%s).",
+                scheduled_next.clip_id,
+                scheduled_next.job_id,
+                delay_seconds / 60.0,
+                scheduled_next.next_attempt_at,
+            )
+
+    processed.append(updated)
+    return processed

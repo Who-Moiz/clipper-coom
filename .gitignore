@@ -1,0 +1,60 @@
+# Secrets & Environment Files (always keep .env.example tracked)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Databases & Persistent State
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# Runtime Workspaces, Downloads & Media Artifacts
+data/
+temp/
+downloads/
+renders/
+output/
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.wav
+*.mp3
+*.m4a
+*.opus
+*.ass
+
+# Python & Tooling Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Virtual Environments & Node Packages
+.venv/
+venv/
+env/
+node_modules/
+
+# OS & IDE Clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

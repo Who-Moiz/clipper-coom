@@ -1,0 +1,966 @@
+"""Tests for FastAPI endpoints, pipeline service orchestration, media serving, and dashboard assets."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
+from app.models import (
+    ClipCandidate,
+    FramingBox,
+    FramingDecision,
+    PipelineJobStatus,
+    RenderResult,
+    TranscriptResult,
+    TranscriptSegment,
+    TranscriptWord,
+)
+from app.pipeline.ingest import AudioIngestResult
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        _env_file=None,
+        DRY_RUN=True,
+        PREFER_QSV=False,
+        GROQ_API_KEY="",
+        GEMINI_API_KEY="",
+        ZERNIO_API_KEY="",
+        ZERNIO_API_KEY_2="",
+        ZERNIO_TIKTOK_ID="",
+        ZERNIO_INSTAGRAM_ID="",
+        ZERNIO_YOUTUBE_ID="",
+        ZERNIO_FACEBOOK_ID="",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+
+
+def _create_synthetic_video(target: Path, duration: float = 16.5) -> None:
+    """Generate a real 1280x720 MP4 with audio + corner cam region using FFmpeg."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size=1280x720:rate=30:duration={duration}",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency=440:sample_rate=48000:duration={duration}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-shortest",
+        str(target),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"FFmpeg synthetic fixture failed: {proc.stderr}"
+
+
+def test_dashboard_and_static_assets(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        index_resp = client.get("/")
+        assert index_resp.status_code == 200
+        assert "Clipper Coom" in index_resp.text
+        assert "/static/app.js" in index_resp.text
+        assert "/static/styles.css" in index_resp.text
+
+        published_page = client.get("/published")
+        assert published_page.status_code == 200
+        assert "Published History" in published_page.text
+
+        analytics_page = client.get("/analytics")
+        assert analytics_page.status_code == 200
+        assert "4-Platform Analytics" in analytics_page.text
+
+        manifest_resp = client.get("/static/manifest.json")
+        assert manifest_resp.status_code == 200
+        manifest_data = manifest_resp.json()
+        assert manifest_data["name"] == "Clipper Coom"
+        assert manifest_data["short_name"] == "Clipper Coom"
+        assert manifest_data["display"] == "standalone"
+
+        icon_resp = client.get("/static/icon.svg")
+        assert icon_resp.status_code == 200
+
+        css_resp = client.get("/static/styles.css")
+        assert css_resp.status_code == 200
+        assert ".clip-card" in css_resp.text
+
+        js_resp = client.get("/static/app.js")
+        assert js_resp.status_code == 200
+        assert "/api/jobs" in js_resp.text
+
+        favicon_resp = client.get("/favicon.ico")
+        assert favicon_resp.status_code == 204
+
+
+def test_health_and_config_do_not_expose_secrets(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "GROQ_API_KEY": "gsk_secret_value",
+            "GEMINI_API_KEY": "gem_secret_value",
+            "ZERNIO_API_KEY": "zernio_secret_value",
+            "ZERNIO_API_KEY_2": "zernio2_secret_value",
+        }
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        h_data = health.json()
+        assert h_data["status"] == "ok"
+        assert h_data["dry_run"] is True
+        assert h_data["ffmpeg_available"] is True
+        assert isinstance(h_data["qsv_available"], bool)
+
+        cfg = client.get("/api/config")
+        assert cfg.status_code == 200
+        c_text = cfg.text
+        assert "gsk_secret_value" not in c_text
+        assert "gem_secret_value" not in c_text
+        assert "zernio_secret_value" not in c_text
+        assert "zernio2_secret_value" not in c_text
+        c_data = cfg.json()
+        assert set(c_data.keys()) == {
+            "dry_run",
+            "prefer_qsv",
+            "qsv_available",
+            "min_clip_seconds",
+            "max_clip_seconds",
+            "target_width",
+            "target_height",
+            "delete_after_publish",
+            "publish_min_delay_minutes",
+            "publish_max_delay_minutes",
+            "zernio_api_url",
+            "has_groq_key",
+            "has_gemini_key",
+            "has_zernio_key",
+            "has_zernio_key_2",
+            "data_dir",
+            "output_dir",
+        }
+        assert c_data["publish_min_delay_minutes"] == 30
+        assert c_data["publish_max_delay_minutes"] == 120
+        assert c_data["has_groq_key"] is True
+        assert c_data["has_gemini_key"] is True
+        assert c_data["has_zernio_key"] is True
+        assert c_data["has_zernio_key_2"] is True
+        assert c_data["delete_after_publish"] is True
+        assert c_data["min_clip_seconds"] == 35.0
+        assert c_data["max_clip_seconds"] == 120.0
+        assert c_data["target_width"] == 1080
+        assert c_data["target_height"] == 1920
+
+
+def test_validation_404_and_path_traversal(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        bad_job = client.post("/api/jobs", json={"source": "   ", "max_clips": 2})
+        assert bad_job.status_code == 422
+
+        too_many = client.post("/api/jobs", json={"source": "video.mp4", "max_clips": 101})
+        assert too_many.status_code == 422
+
+        missing_job = client.get("/api/jobs/job_missing")
+        assert missing_job.status_code == 404
+
+        missing_retry = client.post("/api/queue/nonexistent_pub/retry")
+        assert missing_retry.status_code == 404
+
+        missing_clip = client.get("/clips/does_not_exist.mp4")
+        assert missing_clip.status_code == 404
+
+        traversal = client.get("/clips/%2e%2e/pyproject.toml")
+        assert traversal.status_code in (403, 404)
+
+
+def test_mocked_pipeline_lifecycle_and_queue_retry(tmp_path: Path, monkeypatch) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    def fake_ingest(source: str, work_dir: Path, *, settings: Settings | None = None) -> AudioIngestResult:
+        audio = work_dir / "audio.mp3"
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"ID3dummy")
+        return AudioIngestResult(
+            source=source,
+            is_remote=False,
+            audio_path=audio,
+            duration=65.0,
+            title="Insane Clutch Stream",
+            creator="StreamerPro",
+            game="Valorant",
+            metadata={"title": "Insane Clutch Stream", "creator": "StreamerPro", "game": "Valorant"},
+        )
+
+    def fake_transcribe(
+        audio_path: Path, settings: Settings, client=None, *, warnings_out=None
+    ) -> TranscriptResult:
+        words = [
+            TranscriptWord(word="Watch", start=1.0, end=1.4),
+            TranscriptWord(word="this", start=1.5, end=1.8),
+            TranscriptWord(word="clutch", start=1.9, end=2.5),
+        ]
+        return TranscriptResult(
+            language="en",
+            duration=65.0,
+            text="Watch this clutch",
+            segments=[TranscriptSegment(id=0, start=1.0, end=2.5, text="Watch this clutch", words=words)],
+            words=words,
+        )
+
+    def fake_select(
+        transcript, metadata, settings, max_clips=None, *, warnings_out=None
+    ) -> list[ClipCandidate]:
+        return [
+            ClipCandidate(
+                clip_id="clip_01",
+                title="1v5 Ace Clutch",
+                hook="Wait for the final shot!",
+                start=0.0,
+                end=42.0,
+                duration=42.0,
+                viral_score=95.5,
+                reason="High energy clutch payoff",
+                creator="StreamerPro",
+                game="Valorant",
+                tags=["valorant", "ace"],
+            )
+        ]
+
+    def fake_download(source: str, start: float, end: float, output_path: Path, *, settings=None) -> Path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"rawmp4")
+        return output_path
+
+    def fake_framing(video_path: Path, sample_fps: float = 1.0) -> list[FramingDecision]:
+        return [
+            FramingDecision(
+                start=0.0,
+                end=22.0,
+                mode="split_screen",
+                face_box=FramingBox(x=20, y=20, width=280, height=210),
+                confidence=0.92,
+            )
+        ]
+
+    def fake_ass(words, clip_start, clip_end, output_ass_path: Path, framing_mode="split_screen") -> Path:
+        output_ass_path.parent.mkdir(parents=True, exist_ok=True)
+        output_ass_path.write_text("[Script Info]\nPlayResX: 1080\nPlayResY: 1920\n", encoding="utf-8")
+        return output_ass_path
+
+    def fake_render(
+        input_path,
+        output_path: Path,
+        framing_decisions,
+        ass_path=None,
+        prefer_qsv=True,
+        ffmpeg_bin="ffmpeg",
+        *,
+        clip_id=None,
+        target_width=1080,
+        target_height=1920,
+        preview_dir=None,
+        extract_previews=True,
+    ) -> RenderResult:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"rendered-mp4-bytes")
+        prev_dir = out.parent / "previews" / (clip_id or out.stem)
+        prev_dir.mkdir(parents=True, exist_ok=True)
+        frame1 = prev_dir / "frame_01.png"
+        frame1.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return RenderResult(
+            clip_id=clip_id or out.stem,
+            output_path=str(out),
+            ass_path=str(ass_path) if ass_path else None,
+            width=target_width,
+            height=target_height,
+            duration=22.0,
+            encoder_used="libx264",
+            framing_mode="split_screen",
+            preview_frames=[str(frame1)],
+        )
+
+    monkeypatch.setattr("app.service.ingest_audio", fake_ingest)
+    monkeypatch.setattr("app.service.transcribe_audio", fake_transcribe)
+    monkeypatch.setattr("app.service.select_viral_clips", fake_select)
+    monkeypatch.setattr("app.service.download_clip_section", fake_download)
+    monkeypatch.setattr("app.service.analyze_framing", fake_framing)
+    monkeypatch.setattr("app.service.generate_ass_subtitles", fake_ass)
+    monkeypatch.setattr("app.service.render_vertical_clip", fake_render)
+
+    with TestClient(app) as client:
+        # Upload endpoint test
+        upload_resp = client.post(
+            "/api/upload",
+            files={"file": ("sample.mp4", b"fake-video-content", "video/mp4")},
+        )
+        assert upload_resp.status_code == 200
+        uploaded_source = upload_resp.json()["source"]
+        assert Path(uploaded_source).is_file()
+
+        # Submit pipeline job in Auto mode (max_clips=None)
+        post_resp = client.post(
+            "/api/jobs",
+            json={"source": uploaded_source, "max_clips": None, "dry_run": True},
+        )
+        assert post_resp.status_code == 202
+        job_id = post_resp.json()["job_id"]
+
+        # Verify job completed
+        job_resp = client.get(f"/api/jobs/{job_id}")
+        assert job_resp.status_code == 200
+        job_data = job_resp.json()
+        assert job_data["status"] == "completed"
+        assert len(job_data["candidates"]) == 1
+        assert len(job_data["rendered_clips"]) == 1
+        assert len(job_data["publish_jobs"]) == 1
+
+        # Verify jobs list
+        jobs_list = client.get("/api/jobs")
+        assert jobs_list.status_code == 200
+        assert any(j["job_id"] == job_id for j in jobs_list.json())
+
+        # Verify clips listing and media routes
+        clips_resp = client.get("/api/clips")
+        assert clips_resp.status_code == 200
+        clips = clips_resp.json()
+        assert len(clips) == 1
+        clip = clips[0]
+        assert clip["creator"] == "StreamerPro"
+        assert clip["game"] == "Valorant"
+        assert clip["viral_score"] == 95.5
+        assert client.get(clip["video_url"]).status_code == 200
+        assert client.get(clip["preview_urls"][0]).status_code == 200
+
+        # Verify queue listing and dry-run batch process
+        queue_resp = client.get("/api/queue")
+        assert queue_resp.status_code == 200
+        q_items = queue_resp.json()
+        assert len(q_items) == 1
+        pub_job_id = q_items[0]["job_id"]
+        assert q_items[0]["status"] == "pending"
+        assert q_items[0]["title"] == "1v5 Ace Clutch"
+        assert "Wait for the final shot!" in q_items[0]["description"]
+        assert q_items[0]["platforms"] == ["youtube", "facebook", "tiktok", "instagram"]
+
+        proc_resp = client.post("/api/queue/process")
+        assert proc_resp.status_code == 200
+        proc_data = proc_resp.json()
+        assert proc_data["count"] == 1
+        assert proc_data["dry_run"] is True
+        assert proc_data["processed"][0]["status"] == "dry_run"
+        for plat in ("youtube", "facebook", "tiktok", "instagram"):
+            assert proc_data["processed"][0]["platform_results"][plat]["status"] == "dry_run"
+
+        # Simulate failure then retry endpoint
+        svc = app.state.service
+        svc.queue.mark_failed_or_retry(pub_job_id, "transient error", retryable=False)
+        failed_item = svc.queue.get(pub_job_id)
+        assert failed_item is not None and failed_item.status == "failed"
+
+        retry_resp = client.post(f"/api/queue/{pub_job_id}/retry")
+        assert retry_resp.status_code == 200
+        assert retry_resp.json()["status"] == "pending"
+
+        reprocess_resp = client.post("/api/queue/process")
+        assert reprocess_resp.status_code == 200
+        assert reprocess_resp.json()["processed"][0]["status"] == "dry_run"
+
+
+def test_real_ffmpeg_local_pipeline_dry_run(tmp_path: Path) -> None:
+    video_path = tmp_path / "input_vod.mp4"
+    _create_synthetic_video(video_path, duration=38.0)
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/jobs",
+            json={"source": str(video_path), "max_clips": None, "dry_run": True, "prefer_qsv": False},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+
+        job_resp = client.get(f"/api/jobs/{job_id}")
+        assert job_resp.status_code == 200
+        job_data = job_resp.json()
+        assert job_data["status"] == "completed", f"Job failed: {job_data.get('error')} | logs={job_data.get('logs')}"
+        assert job_data["resolved_max_clips"] >= 1
+        assert len(job_data["warnings"]) >= 2  # Missing Groq & Gemini keys surface warnings
+        assert len(job_data["rendered_clips"]) == 1
+        rendered = job_data["rendered_clips"][0]
+        assert rendered["width"] == 1080
+        assert rendered["height"] == 1920
+        assert 35.0 <= rendered["duration"] <= 120.0
+
+        clips = client.get("/api/clips").json()
+        assert len(clips) == 1
+        media_resp = client.get(clips[0]["video_url"])
+        assert media_resp.status_code == 200
+        assert len(media_resp.content) > 1000
+
+        proc_resp = client.post("/api/queue/process")
+        assert proc_resp.status_code == 200
+        assert proc_resp.json()["count"] == 1
+        assert proc_resp.json()["processed"][0]["status"] == "dry_run"
+
+
+def test_auto_and_high_manual_clip_cap_requests(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(_make_settings(tmp_path))
+    monkeypatch.setattr(app.state.service, "run_job", lambda job_id: app.state.service.get_job(job_id))
+    with TestClient(app) as client:
+        auto_resp = client.post("/api/jobs", json={"source": "vod.mp4", "max_clips": "auto"})
+        assert auto_resp.status_code == 202
+        assert auto_resp.json()["resolved_max_clips"] is None
+
+        manual_50_resp = client.post("/api/jobs", json={"source": "vod.mp4", "max_clips": 50})
+        assert manual_50_resp.status_code == 202
+        assert manual_50_resp.json()["resolved_max_clips"] == 50
+
+        manual_100_resp = client.post("/api/jobs", json={"source": "vod.mp4", "max_clips": 100})
+        assert manual_100_resp.status_code == 202
+        assert manual_100_resp.json()["resolved_max_clips"] == 100
+
+
+def test_two_pass_youtube_subtitle_pipeline_and_pass2_fallback(tmp_path: Path, monkeypatch) -> None:
+    settings = _make_settings(tmp_path).model_copy(update={"GROQ_API_KEY": "gsk_pass2_key"})
+    app = create_app(settings)
+
+    yt_words = [
+        TranscriptWord(word="Bro", start=600.2, end=600.6),
+        TranscriptWord(word="look", start=600.7, end=601.1),
+        TranscriptWord(word="at", start=601.2, end=601.5),
+        TranscriptWord(word="this!", start=601.6, end=602.1),
+        TranscriptWord(word="Second", start=1800.2, end=1800.7),
+        TranscriptWord(word="clip", start=1800.8, end=1801.3),
+    ]
+    yt_transcript = TranscriptResult(
+        language="en",
+        duration=21600.0,
+        text="Bro look at this! Second clip",
+        segments=[
+            TranscriptSegment(id=0, start=600.0, end=645.0, text="Bro look at this!", words=yt_words[:4]),
+            TranscriptSegment(id=1, start=1800.0, end=1845.0, text="Second clip", words=yt_words[4:]),
+        ],
+        words=yt_words,
+    )
+
+    def fake_yt_ingest(source: str, work_dir: Path, *, settings=None) -> AudioIngestResult:
+        sub_file = work_dir / "ingest_subtitles.en.json3"
+        sub_file.parent.mkdir(parents=True, exist_ok=True)
+        sub_file.write_text("{}", encoding="utf-8")
+        return AudioIngestResult(
+            source=source,
+            is_remote=True,
+            audio_path=None,
+            duration=21600.0,
+            title="6h Live VOD",
+            creator="IShowSpeed",
+            game="Gaming",
+            metadata={"title": "6h Live VOD", "creator": "IShowSpeed", "game": "Gaming"},
+            subtitle_path=sub_file,
+            transcript=yt_transcript,
+            transcript_source="youtube_subtitles",
+        )
+
+    def forbid_full_vod_transcribe(*args, **kwargs):
+        raise AssertionError("Full-VOD transcribe_audio must be skipped when YouTube subtitles exist")
+
+    def fake_select(transcript, metadata, settings, max_clips=None, *, warnings_out=None):
+        return [
+            ClipCandidate(
+                clip_id="clip_01",
+                title="Clip One",
+                hook="Bro look!",
+                start=600.0,
+                end=645.0,
+                duration=45.0,
+                viral_score=95.0,
+                reason="Peak reaction",
+                creator="IShowSpeed",
+                game="Gaming",
+                tags=["gaming"],
+            ),
+            ClipCandidate(
+                clip_id="clip_02",
+                title="Clip Two",
+                hook="Second clip",
+                start=1800.0,
+                end=1845.0,
+                duration=45.0,
+                viral_score=90.0,
+                reason="Second peak",
+                creator="IShowSpeed",
+                game="Gaming",
+                tags=["gaming"],
+            ),
+        ]
+
+    def fake_download(source, start, end, output_path: Path, *, settings=None) -> Path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"clip")
+        return output_path
+
+    def fake_framing(video_path: Path, sample_fps: float = 1.0):
+        return [
+            FramingDecision(
+                start=0.0,
+                end=45.0,
+                mode="split_screen",
+                face_box=FramingBox(x=0, y=0, width=320, height=240),
+            )
+        ]
+
+    align_calls: list[tuple[float, float]] = []
+
+    def fake_align_clip(
+        clip_video_path,
+        work_dir,
+        settings,
+        *,
+        fallback_words,
+        clip_start,
+        clip_end,
+        warnings_out=None,
+    ):
+        align_calls.append((clip_start, clip_end))
+        if len(align_calls) == 1:
+            return (
+                [
+                    TranscriptWord(word="Precise", start=0.1, end=0.5),
+                    TranscriptWord(word="Groq", start=0.55, end=0.95),
+                    TranscriptWord(word="sync!", start=1.0, end=1.4),
+                ],
+                0.0,
+                clip_end - clip_start,
+                "groq_whisper",
+            )
+        if warnings_out is not None:
+            warnings_out.append("Pass 2 Groq alignment failed (HTTP 429); falling back to shifted YouTube captions.")
+        return fallback_words, clip_start, clip_end, "youtube_subtitles"
+
+    ass_recorded: list[tuple[float, float, list[str]]] = []
+
+    def fake_ass(words, clip_start, clip_end, output_ass_path: Path, framing_mode="split_screen") -> Path:
+        ass_recorded.append((clip_start, clip_end, [w.word for w in words]))
+        output_ass_path.parent.mkdir(parents=True, exist_ok=True)
+        output_ass_path.write_text("[Script Info]\n", encoding="utf-8")
+        return output_ass_path
+
+    def fake_render(input_path, output_path: Path, framing_decisions, ass_path=None, **kwargs) -> RenderResult:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"mp4")
+        return RenderResult(
+            clip_id=kwargs.get("clip_id") or output_path.stem,
+            output_path=str(output_path),
+            ass_path=str(ass_path) if ass_path else None,
+            width=1080,
+            height=1920,
+            duration=45.0,
+            encoder_used="h264_qsv",
+            framing_mode="split_screen",
+            preview_frames=[],
+        )
+
+    monkeypatch.setattr("app.service.ingest_audio", fake_yt_ingest)
+    monkeypatch.setattr("app.service.transcribe_audio", forbid_full_vod_transcribe)
+    monkeypatch.setattr("app.service.select_viral_clips", fake_select)
+    monkeypatch.setattr("app.service.download_clip_section", fake_download)
+    monkeypatch.setattr("app.service.analyze_framing", fake_framing)
+    monkeypatch.setattr("app.service.align_clip_with_groq", fake_align_clip)
+    monkeypatch.setattr("app.service.generate_ass_subtitles", fake_ass)
+    monkeypatch.setattr("app.service.render_vertical_clip", fake_render)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/jobs",
+            json={"source": "https://www.youtube.com/live/izXcd-bU72k", "max_clips": None},
+        )
+        assert resp.status_code == 202
+        job_data = client.get(f"/api/jobs/{resp.json()['job_id']}").json()
+
+    assert job_data["status"] == "completed"
+    assert len(align_calls) == 2
+    assert ass_recorded[0] == (0.0, 45.0, ["Precise", "Groq", "sync!"])
+    assert ass_recorded[1][0] == 1800.0 and ass_recorded[1][1] == 1845.0
+    assert any("HTTP 429" in w for w in job_data["warnings"])
+    assert any("Pass 1: Parsed YouTube subtitles" in log for log in job_data["logs"])
+
+
+def test_pending_vs_published_endpoints_and_quota_resume_endpoints(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path).model_copy(update={"DRY_RUN": False})
+    app = create_app(settings)
+    svc = app.state.service
+
+    out_dir = settings.OUTPUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    p_pending = out_dir / "pending.mp4"
+    p_pending.write_bytes(b"pending")
+
+    svc._save_job(
+        PipelineJobStatus(
+            job_id="job_views",
+            source="https://youtube.com/watch?v=views",
+            stage="queue",
+            status="completed",
+            dry_run=False,
+            rendered_clips=[
+                RenderResult(
+                    clip_id="clip-pub",
+                    output_path=str(out_dir / "pub.mp4"),
+                    width=1080,
+                    height=1920,
+                    duration=40.0,
+                    encoder_used="libx264",
+                    framing_mode="split_screen",
+                ),
+                RenderResult(
+                    clip_id="clip-pend",
+                    output_path=str(p_pending),
+                    width=1080,
+                    height=1920,
+                    duration=42.0,
+                    encoder_used="libx264",
+                    framing_mode="split_screen",
+                ),
+            ],
+        )
+    )
+
+    pub_item = svc.queue.enqueue(
+        clip_id="clip-pub",
+        pipeline_job_id="job_views",
+        video_path=str(out_dir / "pub.mp4"),
+        title="Already Published Short",
+        caption="Already Published Short",
+        creator="StreamerA",
+        game="Valorant",
+        platforms=["youtube", "facebook", "tiktok", "instagram"],
+        dry_run=False,
+    )
+    svc.queue.mark_succeeded(
+        pub_item.job_id,
+        external_post_id="zernio_2:yt1, zernio:tt1",
+        dry_run=False,
+        platform_results={
+            "youtube": {"status": "published", "platform_post_id": "yt_1", "platform_post_url": "https://youtu.be/1"},
+            "tiktok": {"status": "published", "platform_post_id": "tt_1"},
+        },
+    )
+
+    dry_item = svc.queue.enqueue(
+        clip_id="clip-dry-old",
+        video_path=str(out_dir / "dry_old.mp4"),
+        title="Old Dry Run",
+        caption="Old Dry Run",
+        platforms=["tiktok"],
+        dry_run=True,
+    )
+    svc.queue.mark_succeeded(dry_item.job_id, external_post_id="dry_1", dry_run=True)
+
+    svc.queue.enqueue(
+        clip_id="clip-pend",
+        pipeline_job_id="job_views",
+        video_path=str(p_pending),
+        title="Pending Short",
+        caption="Pending Short",
+        platforms=["youtube", "tiktok"],
+        dry_run=False,
+    )
+
+    with TestClient(app) as client:
+        # /api/clips hides published by default
+        active_clips = client.get("/api/clips").json()
+        assert [c["clip_id"] for c in active_clips] == ["clip-pend"]
+        all_clips = client.get("/api/clips?include_published=true").json()
+        assert {c["clip_id"] for c in all_clips} == {"clip-pub", "clip-pend"}
+
+        # /api/queue?active_only=true hides BOTH published and dry_run items (front-page table)
+        active_q = client.get("/api/queue?active_only=true").json()
+        assert [q["clip_id"] for q in active_q] == ["clip-pend"]
+
+        # /api/published returns published live items by default, or with dry_run on toggle
+        pub_live = client.get("/api/published").json()
+        assert [q["clip_id"] for q in pub_live] == ["clip-pub"]
+        assert pub_live[0]["platform_results"]["youtube"]["platform_post_url"] == "https://youtu.be/1"
+
+        pub_with_dry = client.get("/api/published?include_dry_run=true").json()
+        assert {q["clip_id"] for q in pub_with_dry} == {"clip-pub", "clip-dry-old"}
+
+        # Quota pause state & resume API
+        svc.queue.pause_publishing(platform="youtube", reason="Daily quota limit reached")
+        state_resp = client.get("/api/queue/state").json()
+        assert state_resp["publish_paused"] is True
+        assert state_resp["paused_platform"] == "youtube"
+
+        resume_resp = client.post("/api/queue/resume")
+        assert resume_resp.status_code == 200
+        assert resume_resp.json()["publish_paused"] is False
+
+
+def test_sequential_multi_link_source_queue_fifo_execution(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(_make_settings(tmp_path))
+    svc = app.state.service
+
+    execution_order: list[str] = []
+    in_flight: list[str] = []
+
+    def fake_run_job(job_id: str) -> PipelineJobStatus:
+        job = svc.get_job(job_id)
+        assert job is not None
+        assert len(in_flight) == 0, "Sequential link worker must never run two links concurrently"
+        in_flight.append(job.source)
+        execution_order.append(job.source)
+        svc._update_job(job_id, status="completed", stage="queue")
+        in_flight.pop()
+        return svc.get_job(job_id)  # type: ignore[return-value]
+
+    monkeypatch.setattr(svc, "run_job", fake_run_job)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/source-queue",
+            json={
+                "urls": "https://youtube.com/watch?v=link1\nhttps://youtube.com/watch?v=link2\nhttps://youtube.com/watch?v=link3",
+                "max_clips": "auto",
+                "dry_run": True,
+            },
+        )
+        assert resp.status_code == 202
+        queued = resp.json()
+        assert len(queued) == 3
+        assert [q["position"] for q in queued] == [1, 2, 3]
+
+        # Drain synchronously via process_next_source_link if background thread didn't finish first
+        while svc.process_next_source_link() is not None:
+            pass
+        # Briefly wait if background thread currently had an item mid-execution
+        import time
+
+        for _ in range(40):
+            items = client.get("/api/source-queue").json()
+            if all(item["status"] == "completed" for item in items):
+                break
+            time.sleep(0.05)
+
+        final_items = client.get("/api/source-queue").json()
+        assert len(final_items) == 3
+        assert all(item["status"] == "completed" for item in final_items)
+        assert all(item["job_id"] for item in final_items)
+        assert execution_order == [
+            "https://youtube.com/watch?v=link1",
+            "https://youtube.com/watch?v=link2",
+            "https://youtube.com/watch?v=link3",
+        ]
+
+
+def test_dual_zernio_analytics_aggregation_cache_and_402_partial(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+
+    from app.publisher import MultiPlatformPublisher, ZernioClient
+
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "DRY_RUN": False,
+            "ZERNIO_API_KEY": "z_primary_key",
+            "ZERNIO_API_KEY_2": "z_secondary_key",
+            "ZERNIO_API_URL": "https://zernio.com/api/v1",
+        }
+    )
+    app = create_app(settings)
+    svc = app.state.service
+
+    pub_item = svc.queue.enqueue(
+        clip_id="clip-viral-analytics",
+        video_path=str(settings.OUTPUT_DIR / "viral_analytics.mp4"),
+        title="Insane 4-Plat Endgame",
+        caption="Insane 4-Plat Endgame",
+        creator="Shroud",
+        game="Valorant",
+        platforms=["youtube", "facebook", "tiktok", "instagram"],
+        dry_run=False,
+    )
+    svc.queue.mark_succeeded(
+        pub_item.job_id,
+        external_post_id="zernio_2:post_sec_1, zernio:post_pri_1",
+        dry_run=False,
+        platform_results={
+            "youtube": {
+                "provider": "zernio_2",
+                "status": "published",
+                "post_id": "post_sec_1",
+                "platform_post_id": "yt_100",
+                "platform_post_url": "https://youtube.com/shorts/yt_100",
+            },
+            "facebook": {
+                "provider": "zernio_2",
+                "status": "published",
+                "post_id": "post_sec_1",
+                "platform_post_id": "fb_200",
+                "platform_post_url": "https://facebook.com/reel/fb_200",
+            },
+            "tiktok": {
+                "provider": "zernio",
+                "status": "published",
+                "post_id": "post_pri_1",
+                "platform_post_id": "tt_300",
+                "platform_post_url": "https://tiktok.com/@user/video/tt_300",
+            },
+            "instagram": {
+                "provider": "zernio",
+                "status": "published",
+                "post_id": "post_pri_1",
+                "platform_post_id": "ig_400",
+                "platform_post_url": "https://instagram.com/reel/ig_400",
+            },
+        },
+    )
+
+    calls = {"pri": 0, "sec": 0, "pri_402": False}
+
+    def _pri_handler(request: httpx.Request) -> httpx.Response:
+        calls["pri"] += 1
+        if calls["pri_402"]:
+            return httpx.Response(402, json={"error": "Analytics add-on required"})
+        if request.url.path.endswith("/analytics/dashboard"):
+            return httpx.Response(200, json={"totals": {"views": 7000, "likes": 600, "comments": 50, "shares": 80}})
+        return httpx.Response(
+            200,
+            json={
+                "posts": [
+                    {
+                        "_id": "post_pri_1",
+                        "platform": "tiktok",
+                        "platformPostId": "tt_300",
+                        "platformPostUrl": "https://tiktok.com/@user/video/tt_300",
+                        "analytics": {"views": 5000, "likes": 450, "comments": 40, "shares": 60},
+                    },
+                    {
+                        "_id": "post_pri_1",
+                        "platform": "instagram",
+                        "platformPostId": "ig_400",
+                        "platformPostUrl": "https://instagram.com/reel/ig_400",
+                        "analytics": {"views": 2000, "likes": 150, "comments": 10, "shares": 20},
+                    },
+                ]
+            },
+        )
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        calls["sec"] += 1
+        if request.url.path.endswith("/analytics/dashboard"):
+            return httpx.Response(200, json={"totals": {"views": 3000, "likes": 250, "comments": 20, "shares": 30}})
+        return httpx.Response(
+            200,
+            json={
+                "posts": [
+                    {
+                        "_id": "post_sec_1",
+                        "platform": "youtube",
+                        "platformPostId": "yt_100",
+                        "platformPostUrl": "https://youtube.com/shorts/yt_100",
+                        "analytics": {"views": 2200, "likes": 200, "comments": 15, "shares": 22},
+                    },
+                    {
+                        "_id": "post_sec_1",
+                        "platform": "facebook",
+                        "platformPostId": "fb_200",
+                        "platformPostUrl": "https://facebook.com/reel/fb_200",
+                        "analytics": {"views": 800, "likes": 50, "comments": 5, "shares": 8},
+                    },
+                ]
+            },
+        )
+
+    def _make_pub(*a, **kw):
+        return MultiPlatformPublisher(
+            settings=settings,
+            zernio_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_pri_handler)),
+                api_key=settings.ZERNIO_API_KEY,
+                provider_label="zernio",
+            ),
+            zernio_secondary_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_sec_handler)),
+                api_key=settings.ZERNIO_API_KEY_2,
+                provider_label="zernio_2",
+            ),
+        )
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+
+    with TestClient(app) as client:
+        r1 = client.get("/api/analytics?days=30")
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["cached"] is False
+        assert d1["totals"]["views"] == 10000
+        assert d1["totals"]["likes"] == 850
+        assert d1["totals"]["comments"] == 70
+        assert d1["totals"]["shares"] == 110
+        assert d1["totals"]["published_count"] == 1
+        assert d1["totals"]["top_clip"]["title"] == "Insane 4-Plat Endgame"
+
+        assert d1["platforms"]["youtube"]["views"] == 2200
+        assert d1["platforms"]["facebook"]["views"] == 800
+        assert d1["platforms"]["tiktok"]["views"] == 5000
+        assert d1["platforms"]["instagram"]["views"] == 2000
+
+        assert len(d1["videos"]) == 1
+        vid = d1["videos"][0]
+        assert vid["clip_id"] == "clip-viral-analytics"
+        assert vid["matched_sqlite"] is True
+        assert vid["totals"]["views"] == 10000
+        assert set(vid["platforms"].keys()) == {"youtube", "facebook", "tiktok", "instagram"}
+
+        first_pri_calls = calls["pri"]
+        first_sec_calls = calls["sec"]
+
+        # Second call within 60s hits memory cache cleanly without extra Zernio requests
+        r2 = client.get("/api/analytics?days=30")
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["cached"] is True
+        assert calls["pri"] == first_pri_calls
+        assert calls["sec"] == first_sec_calls
+
+        # Explicit refresh=true + Primary 402 still shows Secondary YouTube/Facebook metrics cleanly
+        calls["pri_402"] = True
+        r3 = client.get("/api/analytics?days=30&refresh=true")
+        assert r3.status_code == 200
+        d3 = r3.json()
+        assert d3["cached"] is False
+        assert d3["accounts"]["primary"]["analytics_unavailable"] is True
+        assert d3["accounts"]["primary"]["status_code"] == 402
+        assert d3["accounts"]["secondary"]["analytics_unavailable"] is False
+        assert d3["platforms"]["tiktok"]["analytics_unavailable"] is True
+        assert d3["platforms"]["youtube"]["views"] == 2200
+        assert d3["totals"]["views"] == 3000

@@ -1,0 +1,1219 @@
+"""SQLite-backed persistent publishing queue with WAL mode and exponential backoff."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+from uuid import uuid4
+
+from app.models import PublisherState, PublishItem, SourceQueueItem
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _format_dt(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat()
+
+
+def _parse_dt(value: str) -> datetime:
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _row_to_item(row: sqlite3.Row) -> PublishItem:
+    keys = set(row.keys())
+    tags = json.loads(row["tags_json"]) if row["tags_json"] else []
+    platforms = json.loads(row["platforms_json"]) if row["platforms_json"] else []
+    response_data = json.loads(row["response_json"]) if row["response_json"] else None
+    raw_pr = row["platform_results_json"] if "platform_results_json" in keys else None
+    platform_results = json.loads(raw_pr) if raw_pr else {}
+    next_retry_at = row["next_retry_at"]
+    raw_next_attempt = row["next_attempt_at"] if "next_attempt_at" in keys else None
+    next_attempt_at = raw_next_attempt if raw_next_attempt is not None else next_retry_at
+    return PublishItem(
+        job_id=row["job_id"],
+        clip_id=row["clip_id"],
+        pipeline_job_id=row["pipeline_job_id"] if "pipeline_job_id" in keys else None,
+        video_path=row["video_path"],
+        title=row["title"] if "title" in keys and row["title"] is not None else "",
+        description=row["description"] if "description" in keys and row["description"] is not None else "",
+        caption=row["caption"],
+        creator=row["creator"],
+        game=row["game"],
+        tags=tags,
+        platforms=platforms,
+        status=row["status"],
+        attempts=int(row["attempts"]),
+        max_attempts=int(row["max_attempts"]),
+        last_error=row["last_error"],
+        external_post_id=row["external_post_id"],
+        dry_run=bool(row["dry_run"]),
+        next_retry_at=next_retry_at,
+        next_attempt_at=next_attempt_at,
+        published_at=row["published_at"] if "published_at" in keys else None,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        platform_results=platform_results,
+        response_data=response_data,
+    )
+
+
+def _row_to_source_item(row: sqlite3.Row) -> SourceQueueItem:
+    platforms = json.loads(row["platforms_json"]) if row["platforms_json"] else []
+    return SourceQueueItem(
+        id=row["id"],
+        url=row["url"],
+        position=int(row["position"]),
+        status=row["status"],
+        job_id=row["job_id"],
+        max_clips=int(row["max_clips"]) if row["max_clips"] is not None else None,
+        dry_run=bool(row["dry_run"]) if row["dry_run"] is not None else None,
+        prefer_qsv=bool(row["prefer_qsv"]) if row["prefer_qsv"] is not None else None,
+        platforms=platforms,
+        error=row["error"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+class PublishQueue:
+    """Thread-safe SQLite persistent queue for clip publishing jobs."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self._is_memory = str(db_path) == ":memory:"
+        self.db_path = Path(db_path) if not self._is_memory else Path(":memory:")
+        self._lock = threading.RLock()
+        self._memory_conn: sqlite3.Connection | None = None
+
+        if not self._is_memory:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self._init_db()
+
+    def _open_connection(self) -> sqlite3.Connection:
+        target = ":memory:" if self._is_memory else str(self.db_path)
+        conn = sqlite3.connect(
+            target,
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            if self._is_memory:
+                if self._memory_conn is None:
+                    self._memory_conn = self._open_connection()
+                yield self._memory_conn
+            else:
+                conn = self._open_connection()
+                try:
+                    yield conn
+                finally:
+                    conn.close()
+
+    def _init_db(self) -> None:
+        with self._connection() as conn:
+            if not self._is_memory:
+                conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS publish_queue (
+                    job_id TEXT PRIMARY KEY,
+                    clip_id TEXT NOT NULL,
+                    pipeline_job_id TEXT,
+                    video_path TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    caption TEXT NOT NULL,
+                    creator TEXT,
+                    game TEXT,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    platforms_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 3,
+                    last_error TEXT,
+                    external_post_id TEXT,
+                    dry_run INTEGER NOT NULL DEFAULT 1,
+                    platform_results_json TEXT NOT NULL DEFAULT '{}',
+                    response_json TEXT,
+                    next_retry_at TEXT,
+                    next_attempt_at TEXT,
+                    published_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            existing_cols = {
+                str(col_row["name"])
+                for col_row in conn.execute("PRAGMA table_info(publish_queue)").fetchall()
+            }
+            for col_name, col_ddl in (
+                ("title", "TEXT NOT NULL DEFAULT ''"),
+                ("description", "TEXT NOT NULL DEFAULT ''"),
+                ("platform_results_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("pipeline_job_id", "TEXT"),
+                ("next_attempt_at", "TEXT"),
+                ("published_at", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE publish_queue ADD COLUMN {col_name} {col_ddl};")
+
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_publish_queue_clip_id ON publish_queue(clip_id);")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_publish_queue_pipeline_job ON publish_queue(pipeline_job_id);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_publish_queue_status_retry ON publish_queue(status, next_retry_at);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_publish_queue_status_attempt ON publish_queue(status, next_attempt_at);"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_publish_queue_created_at ON publish_queue(created_at);")
+
+            now_iso = _format_dt(_utc_now())
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS publisher_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    publish_paused INTEGER NOT NULL DEFAULT 0,
+                    pause_reason TEXT,
+                    paused_platform TEXT,
+                    paused_at TEXT,
+                    next_scheduled_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO publisher_state (id, publish_paused, updated_at)
+                VALUES (1, 0, ?)
+                """,
+                (now_iso,),
+            )
+
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS source_queue (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    job_id TEXT,
+                    max_clips INTEGER,
+                    dry_run INTEGER,
+                    prefer_qsv INTEGER,
+                    platforms_json TEXT NOT NULL DEFAULT '[]',
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_source_queue_status_pos ON source_queue(status, position);"
+            )
+
+    def close(self) -> None:
+        """Close any held connection (used for in-memory test databases)."""
+        with self._lock:
+            if self._memory_conn is not None:
+                self._memory_conn.close()
+                self._memory_conn = None
+
+    def __enter__(self) -> PublishQueue:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def enqueue(
+        self,
+        clip_id: str,
+        video_path: str | Path,
+        caption: str = "",
+        creator: str | None = None,
+        game: str | None = None,
+        tags: list[str] | None = None,
+        platforms: list[str] | None = None,
+        dry_run: bool = True,
+        max_attempts: int = 3,
+        job_id: str | None = None,
+        deduplicate: bool = True,
+        title: str = "",
+        description: str = "",
+        platform_results: dict[str, dict[str, Any]] | None = None,
+        pipeline_job_id: str | None = None,
+        next_attempt_at: str | None = None,
+    ) -> PublishItem:
+        """Persist a new publish item or return an existing item when deduplicating by clip_id."""
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+
+        effective_caption = caption or (
+            f"{title} — {description}" if title and description else (title or description)
+        )
+        now_iso = _format_dt(_utc_now())
+        assigned_job_id = job_id or f"pub_{uuid4().hex[:12]}"
+        tags_list = list(tags or [])
+        platforms_list = list(platforms or [])
+        pr_dict = dict(platform_results or {})
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if deduplicate:
+                    if job_id is not None:
+                        existing_by_job = conn.execute(
+                            "SELECT * FROM publish_queue WHERE job_id = ?",
+                            (job_id,),
+                        ).fetchone()
+                        if existing_by_job is not None:
+                            conn.execute("COMMIT")
+                            return _row_to_item(existing_by_job)
+
+                    existing_by_clip = conn.execute(
+                        "SELECT * FROM publish_queue WHERE clip_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        (clip_id,),
+                    ).fetchone()
+                    if existing_by_clip is not None:
+                        conn.execute("COMMIT")
+                        return _row_to_item(existing_by_clip)
+
+                conn.execute(
+                    """
+                    INSERT INTO publish_queue (
+                        job_id, clip_id, pipeline_job_id, video_path, title, description, caption, creator, game,
+                        tags_json, platforms_json, status, attempts, max_attempts,
+                        last_error, external_post_id, dry_run, platform_results_json, response_json,
+                        next_retry_at, next_attempt_at, published_at, created_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?, NULL, ?, ?, NULL, ?, ?
+                    )
+                    """,
+                    (
+                        assigned_job_id,
+                        clip_id,
+                        pipeline_job_id,
+                        str(video_path),
+                        title,
+                        description,
+                        effective_caption,
+                        creator,
+                        game,
+                        json.dumps(tags_list),
+                        json.dumps(platforms_list),
+                        int(max_attempts),
+                        1 if dry_run else 0,
+                        json.dumps(pr_dict),
+                        next_attempt_at,
+                        next_attempt_at,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (assigned_job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                assert row is not None
+                return _row_to_item(row)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get(self, job_id: str) -> PublishItem | None:
+        """Fetch a single publish item by job_id."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM publish_queue WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            return _row_to_item(row) if row is not None else None
+
+    def list_items(self, limit: int = 50, status: str | None = None) -> list[PublishItem]:
+        """List queued publish items ordered newest-first."""
+        if limit <= 0:
+            return []
+        with self._connection() as conn:
+            if status is not None:
+                rows = conn.execute(
+                    "SELECT * FROM publish_queue WHERE status = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (status, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM publish_queue ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [_row_to_item(row) for row in rows]
+
+    def list_active_items(self, limit: int = 200) -> list[PublishItem]:
+        """List active/pending/scheduled/partial/failed publish items in FIFO order."""
+        if limit <= 0:
+            return []
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM publish_queue
+                WHERE status NOT IN ('published', 'dry_run')
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [_row_to_item(row) for row in rows]
+
+    def list_published_items(
+        self,
+        *,
+        include_dry_run: bool = False,
+        limit: int = 200,
+    ) -> list[PublishItem]:
+        """List published clips newest-first, optionally including historical dry_run entries."""
+        if limit <= 0:
+            return []
+        with self._connection() as conn:
+            if include_dry_run:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM publish_queue
+                    WHERE status IN ('published', 'dry_run')
+                    ORDER BY COALESCE(published_at, updated_at) DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM publish_queue
+                    WHERE status = 'published'
+                    ORDER BY COALESCE(published_at, updated_at) DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            return [_row_to_item(row) for row in rows]
+
+    def count_unfinished_for_pipeline_job(self, pipeline_job_id: str) -> tuple[int, int]:
+        """Return (total_clips, unfinished_clips) belonging to a pipeline job."""
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_count,
+                    SUM(CASE WHEN status != 'published' THEN 1 ELSE 0 END) AS unfinished_count
+                FROM publish_queue
+                WHERE pipeline_job_id = ?
+                """,
+                (pipeline_job_id,),
+            ).fetchone()
+            if row is None:
+                return (0, 0)
+            return int(row["total_count"] or 0), int(row["unfinished_count"] or 0)
+
+    def _build_publisher_state(self, conn: sqlite3.Connection) -> PublisherState:
+        state_row = conn.execute("SELECT * FROM publisher_state WHERE id = 1").fetchone()
+        next_row = conn.execute(
+            """
+            SELECT clip_id, COALESCE(next_attempt_at, next_retry_at) AS sched
+            FROM publish_queue
+            WHERE status IN ('pending', 'retry', 'partial')
+              AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL
+            ORDER BY created_at ASC, rowid ASC
+            LIMIT 1
+            """
+        ).fetchone()
+        pending_exists = conn.execute(
+            "SELECT 1 FROM publish_queue WHERE status IN ('pending', 'retry', 'partial') LIMIT 1"
+        ).fetchone()
+
+        state_sched = state_row["next_scheduled_at"] if state_row is not None else None
+        next_sched = str(next_row["sched"]) if next_row is not None and next_row["sched"] else (
+            str(state_sched) if state_sched and pending_exists is not None else None
+        )
+        next_clip_id = str(next_row["clip_id"]) if next_row is not None and next_row["clip_id"] else None
+
+        if state_row is None:
+            return PublisherState(next_scheduled_at=next_sched, next_scheduled_clip_id=next_clip_id)
+
+        return PublisherState(
+            publish_paused=bool(state_row["publish_paused"]),
+            pause_reason=state_row["pause_reason"],
+            paused_platform=state_row["paused_platform"],
+            paused_at=state_row["paused_at"],
+            next_scheduled_at=next_sched,
+            next_scheduled_clip_id=next_clip_id,
+            updated_at=state_row["updated_at"],
+        )
+
+    def get_publisher_state(self) -> PublisherState:
+        """Return persistent drip scheduler pause and next scheduled publish timestamps."""
+        with self._connection() as conn:
+            return self._build_publisher_state(conn)
+
+    def pause_publishing(
+        self,
+        *,
+        platform: str | None,
+        reason: str,
+        now: datetime | None = None,
+    ) -> PublisherState:
+        """Persist publish_paused=True in SQLite so quota halts survive restarts."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE publisher_state
+                    SET publish_paused = 1,
+                        pause_reason = ?,
+                        paused_platform = ?,
+                        paused_at = COALESCE(paused_at, ?),
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (str(reason), platform, now_iso, now_iso),
+                )
+                state = self._build_publisher_state(conn)
+                conn.execute("COMMIT")
+                return state
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def resume_publishing(self, *, now: datetime | None = None) -> PublisherState:
+        """Clear persistent quota pause state so publishing can resume immediately."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE publisher_state
+                    SET publish_paused = 0,
+                        pause_reason = NULL,
+                        paused_platform = NULL,
+                        paused_at = NULL,
+                        next_scheduled_at = NULL,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (now_iso,),
+                )
+                conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET next_retry_at = ?,
+                        next_attempt_at = ?,
+                        updated_at = ?
+                    WHERE status IN ('retry', 'partial')
+                      AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL
+                    """,
+                    (now_iso, now_iso, now_iso),
+                )
+                conn.execute("COMMIT")
+                return self._build_publisher_state(conn)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def claim_next_due(
+        self,
+        now: datetime | None = None,
+        exclude_job_ids: set[str] | None = None,
+        *,
+        respect_pause: bool = True,
+    ) -> PublishItem | None:
+        """Atomically claim the oldest pending or retry item whose drip/backoff window is due."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        excluded = exclude_job_ids or set()
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                state_row = conn.execute("SELECT * FROM publisher_state WHERE id = 1").fetchone()
+                if respect_pause and state_row is not None and bool(state_row["publish_paused"]):
+                    conn.execute("COMMIT")
+                    return None
+
+                drip_gate = (
+                    _parse_dt(state_row["next_scheduled_at"])
+                    if state_row is not None and state_row["next_scheduled_at"]
+                    else None
+                )
+
+                rows = conn.execute(
+                    """
+                    SELECT * FROM publish_queue
+                    WHERE status IN ('pending', 'retry')
+                       OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
+                    ORDER BY created_at ASC, rowid ASC
+                    """
+                ).fetchall()
+                for row in rows:
+                    if row["job_id"] in excluded:
+                        continue
+                    keys = set(row.keys())
+                    raw_attempt = row["next_attempt_at"] if "next_attempt_at" in keys else None
+                    due_str = raw_attempt if raw_attempt is not None else row["next_retry_at"]
+                    if due_str is not None and _parse_dt(due_str) > current_now:
+                        continue
+                    if row["status"] == "pending" and drip_gate is not None and drip_gate > current_now:
+                        continue
+
+                    cursor = conn.execute(
+                        """
+                        UPDATE publish_queue
+                        SET status = 'processing', updated_at = ?
+                        WHERE job_id = ? AND status IN ('pending', 'retry', 'partial')
+                        """,
+                        (now_iso, row["job_id"]),
+                    )
+                    if cursor.rowcount == 1:
+                        if drip_gate is not None and drip_gate <= current_now:
+                            conn.execute(
+                                "UPDATE publisher_state SET next_scheduled_at = NULL, updated_at = ? WHERE id = 1",
+                                (now_iso,),
+                            )
+                        updated = conn.execute(
+                            "SELECT * FROM publish_queue WHERE job_id = ?",
+                            (row["job_id"],),
+                        ).fetchone()
+                        conn.execute("COMMIT")
+                        assert updated is not None
+                        return _row_to_item(updated)
+
+                conn.execute("COMMIT")
+                return None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def schedule_next_pending(
+        self,
+        delay_seconds: int,
+        now: datetime | None = None,
+    ) -> PublishItem | None:
+        """Set next_attempt_at on the next pending item for randomized drip cadence."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        clamped_delay = max(0, int(delay_seconds))
+        target_iso = _format_dt(current_now + timedelta(seconds=clamped_delay))
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                next_row = conn.execute(
+                    """
+                    SELECT * FROM publish_queue
+                    WHERE status = 'pending'
+                    ORDER BY created_at ASC, rowid ASC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if next_row is None:
+                    conn.execute(
+                        "UPDATE publisher_state SET next_scheduled_at = NULL, updated_at = ? WHERE id = 1",
+                        (now_iso,),
+                    )
+                    conn.execute("COMMIT")
+                    return None
+
+                conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET next_attempt_at = ?, updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (target_iso, now_iso, next_row["job_id"]),
+                )
+                conn.execute(
+                    "UPDATE publisher_state SET next_scheduled_at = ?, updated_at = ? WHERE id = 1",
+                    (target_iso, now_iso),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (next_row["job_id"],),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_item(updated) if updated is not None else None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_succeeded(
+        self,
+        job_id: str,
+        external_post_id: str | None,
+        dry_run: bool,
+        response_data: dict[str, Any] | None = None,
+        platform_results: dict[str, dict[str, Any]] | None = None,
+        now: datetime | None = None,
+    ) -> PublishItem:
+        """Mark a job as published or dry_run completed."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        final_status = "dry_run" if dry_run else "published"
+        published_at = None if dry_run else now_iso
+        response_json = json.dumps(response_data) if response_data is not None else None
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown publish job_id: {job_id}")
+
+                new_attempts = int(row["attempts"]) + 1
+                merged_pr = json.loads(row["platform_results_json"]) if row["platform_results_json"] else {}
+                if platform_results is not None:
+                    merged_pr.update(platform_results)
+                conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = ?,
+                        attempts = ?,
+                        last_error = NULL,
+                        external_post_id = ?,
+                        dry_run = ?,
+                        platform_results_json = ?,
+                        response_json = ?,
+                        next_retry_at = NULL,
+                        next_attempt_at = NULL,
+                        published_at = COALESCE(?, published_at),
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        final_status,
+                        new_attempts,
+                        external_post_id,
+                        1 if dry_run else 0,
+                        json.dumps(merged_pr),
+                        response_json,
+                        published_at,
+                        now_iso,
+                        job_id,
+                    ),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                assert updated is not None
+                return _row_to_item(updated)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_partial(
+        self,
+        job_id: str,
+        *,
+        external_post_id: str | None,
+        error: str,
+        platform_results: dict[str, dict[str, Any]],
+        dry_run: bool = False,
+        retryable: bool = False,
+        base_backoff_seconds: float = 5,
+        response_data: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> PublishItem:
+        """Record partial multi-provider publish success alongside failed channel errors."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        response_json = json.dumps(response_data) if response_data is not None else None
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown publish job_id: {job_id}")
+
+                new_attempts = int(row["attempts"]) + 1
+                max_attempts = int(row["max_attempts"])
+                if retryable and new_attempts < max_attempts:
+                    delay_seconds = max(0.0, float(base_backoff_seconds)) * (2 ** (new_attempts - 1))
+                    next_retry_iso: str | None = _format_dt(current_now + timedelta(seconds=delay_seconds))
+                else:
+                    next_retry_iso = None
+
+                merged_pr = json.loads(row["platform_results_json"]) if row["platform_results_json"] else {}
+                merged_pr.update(platform_results)
+
+                conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = 'partial',
+                        attempts = ?,
+                        last_error = ?,
+                        external_post_id = ?,
+                        dry_run = ?,
+                        platform_results_json = ?,
+                        response_json = COALESCE(?, response_json),
+                        next_retry_at = ?,
+                        next_attempt_at = ?,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        new_attempts,
+                        str(error),
+                        external_post_id,
+                        1 if dry_run else 0,
+                        json.dumps(merged_pr),
+                        response_json,
+                        next_retry_iso,
+                        next_retry_iso,
+                        now_iso,
+                        job_id,
+                    ),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                assert updated is not None
+                return _row_to_item(updated)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_quota_paused(
+        self,
+        job_id: str,
+        *,
+        error: str,
+        platform: str | None = None,
+        platform_results: dict[str, dict[str, Any]] | None = None,
+        external_post_id: str | None = None,
+        dry_run: bool = False,
+        response_data: dict[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> tuple[PublishItem, PublisherState]:
+        """Park item in recoverable state without burning attempts and pause the scheduler."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        response_json = json.dumps(response_data) if response_data is not None else None
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown publish job_id: {job_id}")
+
+                merged_pr = json.loads(row["platform_results_json"]) if row["platform_results_json"] else {}
+                if platform_results is not None:
+                    merged_pr.update(platform_results)
+
+                any_published = any(
+                    isinstance(v, dict) and v.get("status") == "published" for v in merged_pr.values()
+                )
+                parked_status = "partial" if any_published else "retry"
+                new_attempts = int(row["attempts"]) + 1
+
+                conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = ?,
+                        attempts = ?,
+                        last_error = ?,
+                        external_post_id = COALESCE(?, external_post_id),
+                        dry_run = ?,
+                        platform_results_json = ?,
+                        response_json = COALESCE(?, response_json),
+                        next_retry_at = ?,
+                        next_attempt_at = ?,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        parked_status,
+                        new_attempts,
+                        str(error),
+                        external_post_id,
+                        1 if dry_run else 0,
+                        json.dumps(merged_pr),
+                        response_json,
+                        now_iso,
+                        now_iso,
+                        now_iso,
+                        job_id,
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE publisher_state
+                    SET publish_paused = 1,
+                        pause_reason = ?,
+                        paused_platform = ?,
+                        paused_at = COALESCE(paused_at, ?),
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (str(error), platform, now_iso, now_iso),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                state = self._build_publisher_state(conn)
+                conn.execute("COMMIT")
+                assert updated is not None
+                return _row_to_item(updated), state
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_failed_or_retry(
+        self,
+        job_id: str,
+        error: str,
+        retryable: bool = True,
+        base_backoff_seconds: float = 5,
+        now: datetime | None = None,
+        platform_results: dict[str, dict[str, Any]] | None = None,
+        response_data: dict[str, Any] | None = None,
+    ) -> PublishItem:
+        """Record a failure and either schedule an exponential-backoff retry or mark failed."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        response_json = json.dumps(response_data) if response_data is not None else None
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown publish job_id: {job_id}")
+
+                new_attempts = int(row["attempts"]) + 1
+                max_attempts = int(row["max_attempts"])
+
+                if (not retryable) or (new_attempts >= max_attempts):
+                    next_status = "failed"
+                    next_retry_iso: str | None = None
+                else:
+                    next_status = "retry"
+                    delay_seconds = max(0.0, float(base_backoff_seconds)) * (2 ** (new_attempts - 1))
+                    next_retry_iso = _format_dt(current_now + timedelta(seconds=delay_seconds))
+
+                merged_pr = json.loads(row["platform_results_json"]) if row["platform_results_json"] else {}
+                if platform_results is not None:
+                    merged_pr.update(platform_results)
+
+                conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = ?,
+                        attempts = ?,
+                        last_error = ?,
+                        platform_results_json = ?,
+                        response_json = COALESCE(?, response_json),
+                        next_retry_at = ?,
+                        next_attempt_at = ?,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        next_status,
+                        new_attempts,
+                        str(error),
+                        json.dumps(merged_pr),
+                        response_json,
+                        next_retry_iso,
+                        next_retry_iso,
+                        now_iso,
+                        job_id,
+                    ),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                assert updated is not None
+                return _row_to_item(updated)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def reset_for_retry(self, job_id: str) -> PublishItem | None:
+        """Reset a publish item back to pending state for immediate manual retry."""
+        now_iso = _format_dt(_utc_now())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+
+                existing_pr = json.loads(row["platform_results_json"]) if row["platform_results_json"] else {}
+                preserved_pr = {
+                    k: v
+                    for k, v in existing_pr.items()
+                    if isinstance(v, dict) and v.get("status") == "published"
+                }
+                preserved_post_id = row["external_post_id"] if preserved_pr else None
+
+                conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = 'pending',
+                        attempts = 0,
+                        last_error = NULL,
+                        external_post_id = ?,
+                        platform_results_json = ?,
+                        response_json = NULL,
+                        next_retry_at = NULL,
+                        next_attempt_at = NULL,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (preserved_post_id, json.dumps(preserved_pr), now_iso, job_id),
+                )
+                conn.execute(
+                    "UPDATE publisher_state SET next_scheduled_at = NULL, updated_at = ? WHERE id = 1",
+                    (now_iso,),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_item(updated) if updated is not None else None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def enqueue_sources(
+        self,
+        urls: list[str],
+        *,
+        max_clips: int | None = None,
+        dry_run: bool | None = None,
+        prefer_qsv: bool | None = None,
+        platforms: list[str] | None = None,
+    ) -> list[SourceQueueItem]:
+        """Append one or multiple source links to the sequential FIFO processing queue."""
+        cleaned_urls = [str(u).strip() for u in urls if str(u).strip()]
+        if not cleaned_urls:
+            return []
+
+        now_iso = _format_dt(_utc_now())
+        platforms_json = json.dumps(list(platforms or []))
+        created: list[SourceQueueItem] = []
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                max_pos_row = conn.execute(
+                    "SELECT COALESCE(MAX(position), 0) AS max_pos FROM source_queue"
+                ).fetchone()
+                next_pos = int(max_pos_row["max_pos"] if max_pos_row is not None else 0) + 1
+
+                for offset, url in enumerate(cleaned_urls):
+                    item_id = f"src_{uuid4().hex[:12]}"
+                    pos = next_pos + offset
+                    conn.execute(
+                        """
+                        INSERT INTO source_queue (
+                            id, url, position, status, job_id, max_clips, dry_run, prefer_qsv,
+                            platforms_json, error, created_at, updated_at
+                        ) VALUES (?, ?, ?, 'queued', NULL, ?, ?, ?, ?, NULL, ?, ?)
+                        """,
+                        (
+                            item_id,
+                            url,
+                            pos,
+                            max_clips,
+                            None if dry_run is None else (1 if dry_run else 0),
+                            None if prefer_qsv is None else (1 if prefer_qsv else 0),
+                            platforms_json,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    row = conn.execute("SELECT * FROM source_queue WHERE id = ?", (item_id,)).fetchone()
+                    if row is not None:
+                        created.append(_row_to_source_item(row))
+                conn.execute("COMMIT")
+                return created
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_sources(self, limit: int = 200) -> list[SourceQueueItem]:
+        """List sequential source links ordered by queue position."""
+        if limit <= 0:
+            return []
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM source_queue ORDER BY position ASC, rowid ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [_row_to_source_item(row) for row in rows]
+
+    def claim_next_source(self) -> SourceQueueItem | None:
+        """Atomically claim the next queued source link only if none is currently processing."""
+        now_iso = _format_dt(_utc_now())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                active = conn.execute(
+                    "SELECT 1 FROM source_queue WHERE status = 'processing' LIMIT 1"
+                ).fetchone()
+                if active is not None:
+                    conn.execute("COMMIT")
+                    return None
+
+                next_row = conn.execute(
+                    """
+                    SELECT * FROM source_queue
+                    WHERE status = 'queued'
+                    ORDER BY position ASC, rowid ASC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if next_row is None:
+                    conn.execute("COMMIT")
+                    return None
+
+                cursor = conn.execute(
+                    """
+                    UPDATE source_queue
+                    SET status = 'processing', updated_at = ?
+                    WHERE id = ? AND status = 'queued'
+                    """,
+                    (now_iso, next_row["id"]),
+                )
+                if cursor.rowcount != 1:
+                    conn.execute("COMMIT")
+                    return None
+                updated = conn.execute(
+                    "SELECT * FROM source_queue WHERE id = ?",
+                    (next_row["id"],),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_source_item(updated) if updated is not None else None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def update_source_status(
+        self,
+        source_id: str,
+        *,
+        status: str,
+        job_id: str | None = None,
+        error: str | None = None,
+    ) -> SourceQueueItem | None:
+        """Update status, linked pipeline job_id, or error of a sequential link queue entry."""
+        now_iso = _format_dt(_utc_now())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE source_queue
+                    SET status = ?,
+                        job_id = COALESCE(?, job_id),
+                        error = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, job_id, error, now_iso, source_id),
+                )
+                row = conn.execute("SELECT * FROM source_queue WHERE id = ?", (source_id,)).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_source_item(row) if row is not None else None
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def reconcile_interrupted_sources(self) -> int:
+        """Re-queue any links left in processing state from an unclean shutdown."""
+        now_iso = _format_dt(_utc_now())
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(
+                    """
+                    UPDATE source_queue
+                    SET status = 'queued',
+                        error = 'Re-queued after server restart',
+                        updated_at = ?
+                    WHERE status = 'processing'
+                    """,
+                    (now_iso,),
+                )
+                count = int(cursor.rowcount)
+                conn.execute("COMMIT")
+                return count
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise

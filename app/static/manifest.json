@@ -1,0 +1,19 @@
+{
+  "name": "Clipper Coom",
+  "short_name": "Clipper Coom",
+  "description": "Clipper Coom — Autonomous long-form VOD to 9:16 viral shorts pipeline, drip publisher, and 4-platform analytics",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090b10",
+  "theme_color": "#090b10",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
