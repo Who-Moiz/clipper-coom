@@ -260,6 +260,10 @@ def create_app(
     def resume_queue(request: Request) -> PublisherState:
         return _get_service(request).resume_publishing()
 
+    @application.post("/api/queue/reset-adaptive-cap", response_model=PublisherState)
+    def reset_adaptive_cap(request: Request) -> PublisherState:
+        return _get_service(request).reset_adaptive_cap()
+
     @application.post("/api/queue/process")
     def process_queue(
         request: Request,

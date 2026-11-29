@@ -122,7 +122,10 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         assert "selectJobById" in js_resp.text
         assert "clear-finished-sources-btn" in index_resp.text
         assert "force-publish-btn" in index_resp.text
+        assert "adaptive-cap-badge" in index_resp.text
+        assert "reset-adaptive-cap-btn" in index_resp.text
         assert "/api/queue/force-publish-next" in js_resp.text
+        assert "/api/queue/reset-adaptive-cap" in js_resp.text
         assert "updateForcePublishButton" in js_resp.text
         assert ".btn-warn" in css_resp.text
 
@@ -1869,3 +1872,167 @@ def test_api_force_publish_next_endpoint_cap_override_drip_and_quota_pause(
         # 3. Calling force-publish-next while already quota-paused returns HTTP 409.
         blocked_resp = client.post("/api/queue/force-publish-next")
         assert blocked_resp.status_code == 409
+
+
+def test_api_adaptive_cap_207_restriction_and_reset_endpoint(tmp_path: Path, monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    import httpx
+
+    from app.publisher import MultiPlatformPublisher, ZernioClient
+
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "DRY_RUN": False,
+            "DELETE_AFTER_PUBLISH": True,
+            "PUBLISH_MAX_PER_DAY": 14,
+            "ADAPTIVE_CAP_ENABLED": True,
+            "ADAPTIVE_CAP_MIN_DAILY": 3,
+            "ZERNIO_API_KEY": "z_pri",
+            "ZERNIO_API_KEY_2": "z_sec",
+            "ZERNIO_API_URL": "https://zernio.com/api/v1",
+            "ZERNIO_TIKTOK_ID": "acc_tt",
+            "ZERNIO_INSTAGRAM_ID": "acc_ig",
+            "ZERNIO_YOUTUBE_ID": "acc_yt",
+            "ZERNIO_FACEBOOK_ID": "acc_fb",
+        }
+    )
+    app = create_app(settings)
+    svc = app.state.service
+    monkeypatch.setattr(svc, "start_background_workers", lambda **kw: None)
+    monkeypatch.setattr(svc, "stop_background_workers", lambda: None)
+
+    out_dir = settings.OUTPUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    local_today_start = datetime.now().astimezone().replace(hour=0, minute=0, second=5, microsecond=0)
+    seed_utc = local_today_start.astimezone(timezone.utc)
+
+    for idx in range(1, 6):
+        vp = out_dir / f"ac_api_{idx}.mp4"
+        vp.write_bytes(b"mp4")
+        seeded = svc.queue.enqueue(
+            clip_id=f"ac-api-{idx}",
+            video_path=str(vp),
+            caption=f"Seed {idx}",
+            platforms=["youtube", "facebook", "tiktok", "instagram"],
+            dry_run=False,
+        )
+        svc.queue.mark_succeeded(
+            seeded.job_id,
+            external_post_id=f"ac_ext_{idx}",
+            dry_run=False,
+            platform_results={
+                p: {"provider": "zernio", "status": "published", "post_id": f"{p}_{idx}"}
+                for p in ("youtube", "facebook", "tiktok", "instagram")
+            },
+            now=seed_utc + timedelta(seconds=idx),
+        )
+
+    v6 = out_dir / "ac_api_6.mp4"
+    v6.write_bytes(b"mp4-6")
+    c6 = svc.queue.enqueue(
+        clip_id="ac-api-6",
+        video_path=str(v6),
+        caption="Adaptive 6",
+        platforms=["youtube", "facebook", "tiktok", "instagram"],
+        dry_run=False,
+    )
+
+    scenario = {"mode": "spam"}
+
+    def _pri(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200, json={"uploadUrl": "https://r2.pri/up", "publicUrl": "https://cdn.zernio.com/p.mp4"}
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        err_msg = (
+            "spam_risk_too_many_posts: daily upload limit"
+            if scenario["mode"] == "spam"
+            else "This TikTok account has been restricted from posting"
+        )
+        return httpx.Response(
+            207,
+            json={
+                "post": {
+                    "_id": "z1_207",
+                    "platforms": [
+                        {"platform": "instagram", "status": "published", "platformPostId": "ig_6"},
+                        {"platform": "tiktok", "status": "failed", "error": err_msg},
+                    ],
+                }
+            },
+        )
+
+    def _sec(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200, json={"uploadUrl": "https://r2.sec/up", "publicUrl": "https://cdn.zernio.com/s.mp4"}
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        return httpx.Response(
+            201,
+            json={
+                "post": {
+                    "_id": "z2_ok",
+                    "platforms": [
+                        {"platform": "youtube", "status": "published", "platformPostId": "yt_6"},
+                        {"platform": "facebook", "status": "published", "platformPostId": "fb_6"},
+                    ],
+                }
+            },
+        )
+
+    def _make_pub(*a, **kw):
+        return MultiPlatformPublisher(
+            settings=settings,
+            zernio_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_pri)),
+                api_key=settings.ZERNIO_API_KEY,
+                provider_label="zernio",
+            ),
+            zernio_secondary_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_sec)),
+                api_key=settings.ZERNIO_API_KEY_2,
+                provider_label="zernio_2",
+            ),
+        )
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+
+    with TestClient(app) as client:
+        r1 = client.post("/api/queue/force-publish-next")
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["processed"][0]["job_id"] == c6.job_id
+        assert d1["processed"][0]["status"] == "partial"
+        assert d1["state"]["publish_paused"] is True
+        assert d1["state"]["pause_kind"] == "quota"
+        assert d1["state"]["effective_daily_cap"] == 5
+        assert d1["state"]["throttled_by_platform"] == "tiktok"
+        assert v6.is_file()
+
+        reset_resp = client.post("/api/queue/reset-adaptive-cap")
+        assert reset_resp.status_code == 200
+        reset_data = reset_resp.json()
+        assert reset_data["effective_daily_cap"] == 14
+        assert reset_data["throttled_by_platform"] is None
+        assert reset_data["throttle_reason"] is None
+
+        # Resume and encounter HTTP 207 account restriction -> pause_kind="account_restricted".
+        scenario["mode"] = "restricted"
+        res_resp = client.post("/api/queue/resume")
+        assert res_resp.status_code == 200
+        r2 = client.post("/api/queue/force-publish-next")
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["state"]["publish_paused"] is True
+        assert d2["state"]["pause_kind"] == "account_restricted"
+        assert v6.is_file()
+
+        # Subsequent forced publish returns HTTP 409 cleanly until resumed.
+        assert client.post("/api/queue/force-publish-next").status_code == 409

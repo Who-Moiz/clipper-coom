@@ -8,10 +8,11 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Sequence
 from uuid import uuid4
 
 from app.models import PublisherState, PublishItem, SourceQueueItem
+from app.publisher.optimizer import DEFAULT_OPTIMAL_HOURS, compute_today_morning_peak_slot
 
 
 def _utc_now() -> datetime:
@@ -244,8 +245,15 @@ class PublishQueue:
                     pause_reason TEXT,
                     paused_platform TEXT,
                     paused_at TEXT,
+                    pause_kind TEXT,
                     next_scheduled_at TEXT,
                     daily_cap_override_date TEXT,
+                    effective_daily_cap INTEGER,
+                    throttled_by_platform TEXT,
+                    throttle_reason TEXT,
+                    clean_days_at_cap INTEGER NOT NULL DEFAULT 0,
+                    last_cap_eval_date TEXT,
+                    last_error_date TEXT,
                     analytics_snapshot_json TEXT,
                     updated_at TEXT NOT NULL
                 );
@@ -255,10 +263,19 @@ class PublishQueue:
                 str(col_row["name"])
                 for col_row in conn.execute("PRAGMA table_info(publisher_state)").fetchall()
             }
-            if "daily_cap_override_date" not in pub_state_cols:
-                conn.execute("ALTER TABLE publisher_state ADD COLUMN daily_cap_override_date TEXT;")
-            if "analytics_snapshot_json" not in pub_state_cols:
-                conn.execute("ALTER TABLE publisher_state ADD COLUMN analytics_snapshot_json TEXT;")
+            for col_name, col_ddl in (
+                ("pause_kind", "TEXT"),
+                ("daily_cap_override_date", "TEXT"),
+                ("effective_daily_cap", "INTEGER"),
+                ("throttled_by_platform", "TEXT"),
+                ("throttle_reason", "TEXT"),
+                ("clean_days_at_cap", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_cap_eval_date", "TEXT"),
+                ("last_error_date", "TEXT"),
+                ("analytics_snapshot_json", "TEXT"),
+            ):
+                if col_name not in pub_state_cols:
+                    conn.execute(f"ALTER TABLE publisher_state ADD COLUMN {col_name} {col_ddl};")
             conn.execute(
                 """
                 INSERT OR IGNORE INTO publisher_state (id, publish_paused, updated_at)
@@ -567,6 +584,50 @@ class PublishQueue:
                 count += 1
         return count
 
+    def _count_platform_published_today_conn(
+        self,
+        conn: sqlite3.Connection,
+        platform: str | None,
+        *,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> int:
+        tz = _resolve_local_tz(local_tz)
+        current_now = _utc_now() if now is None else _to_utc(now)
+        target_date = current_now.astimezone(tz).date()
+        target_plat = str(platform or "").strip().lower()
+        if not target_plat:
+            return self._count_published_today_conn(conn, now=current_now, local_tz=tz)
+
+        rows = conn.execute(
+            """
+            SELECT status, published_at, updated_at, platform_results_json
+            FROM publish_queue
+            WHERE dry_run = 0 AND status IN ('published', 'partial', 'retry')
+            """
+        ).fetchall()
+        count = 0
+        for row in rows:
+            raw_dt = row["published_at"] or row["updated_at"]
+            if not raw_dt:
+                continue
+            try:
+                row_local = _parse_dt(str(raw_dt)).astimezone(tz)
+            except ValueError:
+                continue
+            if row_local.date() != target_date:
+                continue
+
+            raw_pr = row["platform_results_json"]
+            pr = json.loads(raw_pr) if raw_pr else {}
+            if isinstance(pr, dict) and pr:
+                plat_info = pr.get(target_plat)
+                if isinstance(plat_info, dict) and plat_info.get("status") == "published":
+                    count += 1
+            elif row["status"] == "published":
+                count += 1
+        return count
+
     def count_published_today(
         self,
         now: datetime | None = None,
@@ -640,9 +701,51 @@ class PublishQueue:
         override_date_str = str(raw_override) if raw_override else None
         override_active = bool(override_date_str and override_date_str == today_local_str)
 
+        raw_eff_cap = (
+            state_row["effective_daily_cap"]
+            if state_row is not None and "effective_daily_cap" in state_keys
+            else None
+        )
+        throttled_by = (
+            state_row["throttled_by_platform"]
+            if state_row is not None and "throttled_by_platform" in state_keys
+            else None
+        )
+        throttle_reason = (
+            state_row["throttle_reason"]
+            if state_row is not None and "throttle_reason" in state_keys
+            else None
+        )
+        pause_kind = (
+            state_row["pause_kind"]
+            if state_row is not None and "pause_kind" in state_keys
+            else None
+        )
+        clean_days = (
+            int(state_row["clean_days_at_cap"] or 0)
+            if state_row is not None and "clean_days_at_cap" in state_keys
+            else 0
+        )
+        last_cap_eval = (
+            state_row["last_cap_eval_date"]
+            if state_row is not None and "last_cap_eval_date" in state_keys
+            else None
+        )
+
         published_today = self._count_published_today_conn(conn, now=current_now, local_tz=tz)
         eff_max_per_day = max(0, int(max_per_day))
-        daily_cap_reached = eff_max_per_day > 0 and published_today >= eff_max_per_day and not override_active
+        resolved_daily_cap = (
+            min(eff_max_per_day, max(1, int(raw_eff_cap)))
+            if (raw_eff_cap is not None and eff_max_per_day > 0)
+            else eff_max_per_day
+        )
+        is_paused = bool(state_row["publish_paused"]) if state_row is not None else False
+        daily_cap_reached = (
+            resolved_daily_cap > 0
+            and published_today >= resolved_daily_cap
+            and not override_active
+            and not is_paused
+        )
 
         state_sched = state_row["next_scheduled_at"] if state_row is not None else None
         if next_row is not None and next_row["sched"]:
@@ -660,19 +763,26 @@ class PublishQueue:
                 next_scheduled_clip_id=next_clip_id,
                 published_today=published_today,
                 publish_max_per_day=eff_max_per_day,
+                effective_daily_cap=resolved_daily_cap,
                 daily_cap_reached=daily_cap_reached,
                 daily_cap_override_date=override_date_str,
             )
 
         return PublisherState(
-            publish_paused=bool(state_row["publish_paused"]),
+            publish_paused=is_paused,
             pause_reason=state_row["pause_reason"],
             paused_platform=state_row["paused_platform"],
             paused_at=state_row["paused_at"],
+            pause_kind=pause_kind,
             next_scheduled_at=next_sched,
             next_scheduled_clip_id=next_clip_id,
             published_today=published_today,
             publish_max_per_day=eff_max_per_day,
+            effective_daily_cap=resolved_daily_cap,
+            throttled_by_platform=throttled_by,
+            throttle_reason=throttle_reason,
+            clean_days_at_cap=clean_days,
+            last_cap_eval_date=last_cap_eval,
             daily_cap_reached=daily_cap_reached,
             daily_cap_override_date=override_date_str,
             updated_at=state_row["updated_at"],
@@ -735,14 +845,17 @@ class PublishQueue:
         *,
         platform: str | None,
         reason: str,
+        pause_kind: str = "quota",
         now: datetime | None = None,
         max_per_day: int = 14,
         local_tz: tzinfo | None = None,
     ) -> PublisherState:
-        """Persist publish_paused=True in SQLite so quota halts survive restarts."""
+        """Persist publish_paused=True in SQLite so quota/restriction halts survive restarts."""
+        tz = _resolve_local_tz(local_tz)
         current_now = now if now is not None else _utc_now()
         current_now = _to_utc(current_now)
         now_iso = _format_dt(current_now)
+        today_local_str = current_now.astimezone(tz).date().isoformat()
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -753,13 +866,17 @@ class PublishQueue:
                         pause_reason = ?,
                         paused_platform = ?,
                         paused_at = COALESCE(paused_at, ?),
+                        pause_kind = ?,
+                        clean_days_at_cap = 0,
+                        last_cap_eval_date = ?,
+                        last_error_date = ?,
                         updated_at = ?
                     WHERE id = 1
                     """,
-                    (str(reason), platform, now_iso, now_iso),
+                    (str(reason), platform, now_iso, pause_kind, today_local_str, today_local_str, now_iso),
                 )
                 state = self._build_publisher_state(
-                    conn, max_per_day=max_per_day, now=current_now, local_tz=local_tz
+                    conn, max_per_day=max_per_day, now=current_now, local_tz=tz
                 )
                 conn.execute("COMMIT")
                 return state
@@ -774,7 +891,7 @@ class PublishQueue:
         max_per_day: int = 14,
         local_tz: tzinfo | None = None,
     ) -> PublisherState:
-        """Clear persistent quota pause state so publishing can resume immediately."""
+        """Clear persistent quota/restriction pause state so publishing can resume immediately."""
         current_now = now if now is not None else _utc_now()
         current_now = _to_utc(current_now)
         now_iso = _format_dt(current_now)
@@ -788,6 +905,7 @@ class PublishQueue:
                         pause_reason = NULL,
                         paused_platform = NULL,
                         paused_at = NULL,
+                        pause_kind = NULL,
                         next_scheduled_at = NULL,
                         updated_at = ?
                     WHERE id = 1
@@ -829,6 +947,260 @@ class PublishQueue:
                 return self._build_publisher_state(
                     conn, max_per_day=max_per_day, now=current_now, local_tz=local_tz
                 )
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def evaluate_daily_rollover(
+        self,
+        *,
+        now: datetime | None = None,
+        max_per_day: int = 14,
+        adaptive_cap_enabled: bool = True,
+        recovery_clean_days: int = 2,
+        recovery_step: int = 3,
+        optimal_hours: Sequence[int] | None = None,
+        local_tz: tzinfo | None = None,
+        jitter_fn: Callable[[int, int], int] | None = None,
+    ) -> PublisherState:
+        """Auto-unpause prior-day quota pauses at day rollover and step up throttled caps cleanly."""
+        tz = _resolve_local_tz(local_tz)
+        current_now = now if now is not None else _utc_now()
+        current_now = _to_utc(current_now)
+        now_iso = _format_dt(current_now)
+        today_str = current_now.astimezone(tz).date().isoformat()
+        configured_max = max(0, int(max_per_day))
+        hours = list(optimal_hours) if optimal_hours is not None else list(DEFAULT_OPTIMAL_HOURS)
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                state_row = conn.execute("SELECT * FROM publisher_state WHERE id = 1").fetchone()
+                if state_row is None:
+                    conn.execute("COMMIT")
+                    return self._build_publisher_state(
+                        conn, max_per_day=configured_max, now=current_now, local_tz=tz
+                    )
+
+                keys = set(state_row.keys())
+                is_paused = bool(state_row["publish_paused"])
+                p_kind = state_row["pause_kind"] if "pause_kind" in keys else None
+                paused_at_raw = state_row["paused_at"]
+                paused_date_str = (
+                    _parse_dt(str(paused_at_raw)).astimezone(tz).date().isoformat()
+                    if paused_at_raw
+                    else None
+                )
+                raw_eff_cap = state_row["effective_daily_cap"] if "effective_daily_cap" in keys else None
+                eff_cap = (
+                    min(configured_max, max(1, int(raw_eff_cap)))
+                    if (raw_eff_cap is not None and configured_max > 0)
+                    else configured_max
+                )
+                clean_days = int(state_row["clean_days_at_cap"] or 0) if "clean_days_at_cap" in keys else 0
+                last_eval = state_row["last_cap_eval_date"] if "last_cap_eval_date" in keys else None
+                last_err = state_row["last_error_date"] if "last_error_date" in keys else None
+                throttled_by = (
+                    state_row["throttled_by_platform"] if "throttled_by_platform" in keys else None
+                )
+                throttle_reason = state_row["throttle_reason"] if "throttle_reason" in keys else None
+                override_date = (
+                    state_row["daily_cap_override_date"] if "daily_cap_override_date" in keys else None
+                )
+
+                new_override = None if (override_date and str(override_date) < today_str) else override_date
+                auto_unpause_quota = (
+                    is_paused
+                    and p_kind != "account_restricted"
+                    and paused_date_str is not None
+                    and paused_date_str < today_str
+                )
+
+                if last_eval is not None and str(last_eval) < today_str:
+                    # Only count yesterday as clean when it had zero quota/restriction hits and is not stuck paused.
+                    prev_had_error = bool(last_err and str(last_err) >= str(last_eval)) or bool(
+                        paused_date_str and paused_date_str >= str(last_eval)
+                    )
+                    if (
+                        adaptive_cap_enabled
+                        and configured_max > 0
+                        and eff_cap < configured_max
+                        and not prev_had_error
+                        and not (is_paused and not auto_unpause_quota)
+                    ):
+                        clean_days += 1
+                        if clean_days >= max(1, int(recovery_clean_days)):
+                            eff_cap = min(configured_max, eff_cap + max(1, int(recovery_step)))
+                            clean_days = 0
+                            if eff_cap >= configured_max:
+                                throttled_by = None
+                                throttle_reason = None
+                    elif prev_had_error:
+                        clean_days = 0
+                    last_eval = today_str
+                elif last_eval is None and eff_cap < configured_max and configured_max > 0:
+                    last_eval = today_str
+
+                stored_eff_cap = eff_cap if (configured_max > 0 and eff_cap < configured_max) else None
+
+                if auto_unpause_quota:
+                    morning_utc = compute_today_morning_peak_slot(
+                        current_now,
+                        optimal_hours=hours,
+                        local_tz=tz,
+                        jitter_fn=jitter_fn,
+                    )
+                    morning_iso = _format_dt(morning_utc)
+                    conn.execute(
+                        """
+                        UPDATE publisher_state
+                        SET publish_paused = 0,
+                            pause_reason = NULL,
+                            paused_platform = NULL,
+                            paused_at = NULL,
+                            pause_kind = NULL,
+                            daily_cap_override_date = ?,
+                            effective_daily_cap = ?,
+                            throttled_by_platform = ?,
+                            throttle_reason = ?,
+                            clean_days_at_cap = ?,
+                            last_cap_eval_date = ?,
+                            next_scheduled_at = ?,
+                            updated_at = ?
+                        WHERE id = 1
+                        """,
+                        (
+                            new_override,
+                            stored_eff_cap,
+                            throttled_by,
+                            throttle_reason,
+                            clean_days,
+                            last_eval,
+                            morning_iso,
+                            now_iso,
+                        ),
+                    )
+                    next_row = conn.execute(
+                        """
+                        SELECT job_id, status FROM publish_queue
+                        WHERE status IN ('pending', 'retry')
+                           OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
+                        ORDER BY created_at ASC, rowid ASC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                    if next_row is not None:
+                        if next_row["status"] in {"retry", "partial"}:
+                            conn.execute(
+                                """
+                                UPDATE publish_queue
+                                SET next_attempt_at = ?, next_retry_at = ?, updated_at = ?
+                                WHERE job_id = ?
+                                """,
+                                (morning_iso, morning_iso, now_iso, next_row["job_id"]),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE publish_queue
+                                SET next_attempt_at = ?, updated_at = ?
+                                WHERE job_id = ?
+                                """,
+                                (morning_iso, now_iso, next_row["job_id"]),
+                            )
+                    else:
+                        conn.execute(
+                            "UPDATE publisher_state SET next_scheduled_at = NULL WHERE id = 1"
+                        )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE publisher_state
+                        SET daily_cap_override_date = ?,
+                            effective_daily_cap = ?,
+                            throttled_by_platform = ?,
+                            throttle_reason = ?,
+                            clean_days_at_cap = ?,
+                            last_cap_eval_date = ?,
+                            updated_at = ?
+                        WHERE id = 1
+                        """,
+                        (
+                            new_override,
+                            stored_eff_cap,
+                            throttled_by,
+                            throttle_reason,
+                            clean_days,
+                            last_eval,
+                            now_iso,
+                        ),
+                    )
+
+                state = self._build_publisher_state(
+                    conn, max_per_day=configured_max, now=current_now, local_tz=tz
+                )
+                conn.execute("COMMIT")
+                return state
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def reset_adaptive_cap(
+        self,
+        *,
+        max_per_day: int = 14,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> PublisherState:
+        """Manually restore effective_daily_cap back to configured PUBLISH_MAX_PER_DAY."""
+        tz = _resolve_local_tz(local_tz)
+        current_now = now if now is not None else _utc_now()
+        current_now = _to_utc(current_now)
+        now_iso = _format_dt(current_now)
+        today_str = current_now.astimezone(tz).date().isoformat()
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                state_row = conn.execute("SELECT * FROM publisher_state WHERE id = 1").fetchone()
+                is_paused = bool(state_row["publish_paused"]) if state_row is not None else False
+                published_today = self._count_published_today_conn(conn, now=current_now, local_tz=tz)
+                cap_open = max_per_day <= 0 or published_today < max_per_day
+
+                conn.execute(
+                    """
+                    UPDATE publisher_state
+                    SET effective_daily_cap = NULL,
+                        throttled_by_platform = NULL,
+                        throttle_reason = NULL,
+                        clean_days_at_cap = 0,
+                        last_cap_eval_date = ?,
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (today_str, now_iso),
+                )
+                if not is_paused and cap_open and state_row is not None and state_row["next_scheduled_at"]:
+                    sched_dt = _parse_dt(str(state_row["next_scheduled_at"]))
+                    if sched_dt.astimezone(tz).date().isoformat() > today_str:
+                        conn.execute(
+                            "UPDATE publisher_state SET next_scheduled_at = NULL, updated_at = ? WHERE id = 1",
+                            (now_iso,),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE publish_queue
+                            SET next_attempt_at = CASE WHEN next_attempt_at > ? THEN ? ELSE next_attempt_at END,
+                                next_retry_at = CASE WHEN next_retry_at > ? THEN ? ELSE next_retry_at END,
+                                updated_at = ?
+                            WHERE status IN ('pending', 'retry', 'partial')
+                            """,
+                            (now_iso, now_iso, now_iso, now_iso, now_iso),
+                        )
+                state = self._build_publisher_state(
+                    conn, max_per_day=max_per_day, now=current_now, local_tz=tz
+                )
+                conn.execute("COMMIT")
+                return state
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
@@ -1178,18 +1550,25 @@ class PublishQueue:
         *,
         error: str,
         platform: str | None = None,
+        pause_kind: str = "quota",
         platform_results: dict[str, dict[str, Any]] | None = None,
         external_post_id: str | None = None,
         dry_run: bool = False,
         response_data: dict[str, Any] | None = None,
         now: datetime | None = None,
+        max_per_day: int = 14,
+        adaptive_cap_enabled: bool = True,
+        min_daily_cap: int = 3,
+        local_tz: tzinfo | None = None,
     ) -> tuple[PublishItem, PublisherState]:
-        """Park item in recoverable state without burning attempts and pause the scheduler."""
+        """Park item safely as partial/retry, record pause_kind, and adapt daily cap on quota hits."""
+        tz = _resolve_local_tz(local_tz)
         current_now = now if now is not None else _utc_now()
-        if current_now.tzinfo is None:
-            current_now = current_now.replace(tzinfo=timezone.utc)
+        current_now = _to_utc(current_now)
         now_iso = _format_dt(current_now)
+        today_local_str = current_now.astimezone(tz).date().isoformat()
         response_json = json.dumps(response_data) if response_data is not None else None
+        eff_pause_kind = "account_restricted" if pause_kind == "account_restricted" else "quota"
 
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1240,6 +1619,51 @@ class PublishQueue:
                         job_id,
                     ),
                 )
+
+                state_row = conn.execute("SELECT * FROM publisher_state WHERE id = 1").fetchone()
+                state_keys = set(state_row.keys()) if state_row is not None else set()
+                new_eff_cap = (
+                    state_row["effective_daily_cap"]
+                    if state_row is not None and "effective_daily_cap" in state_keys
+                    else None
+                )
+                throttled_by = (
+                    state_row["throttled_by_platform"]
+                    if state_row is not None and "throttled_by_platform" in state_keys
+                    else None
+                )
+                throttle_reason = (
+                    state_row["throttle_reason"]
+                    if state_row is not None and "throttle_reason" in state_keys
+                    else None
+                )
+
+                configured_max = max(0, int(max_per_day))
+                if adaptive_cap_enabled and eff_pause_kind == "quota" and configured_max > 0:
+                    failing_plats = [
+                        p.strip().lower() for p in str(platform or "").split(",") if p.strip()
+                    ]
+                    if failing_plats:
+                        safe_count = min(
+                            self._count_platform_published_today_conn(
+                                conn, plat, now=current_now, local_tz=tz
+                            )
+                            for plat in failing_plats
+                        )
+                    else:
+                        safe_count = self._count_published_today_conn(conn, now=current_now, local_tz=tz)
+                    current_cap = (
+                        min(configured_max, max(1, int(new_eff_cap)))
+                        if new_eff_cap is not None
+                        else configured_max
+                    )
+                    eff_floor = max(1, min(int(min_daily_cap), configured_max))
+                    adapted = max(eff_floor, min(current_cap, safe_count))
+                    if adapted < configured_max:
+                        new_eff_cap = adapted
+                        throttled_by = failing_plats[0] if failing_plats else (platform or "unknown")
+                        throttle_reason = str(error)
+
                 conn.execute(
                     """
                     UPDATE publisher_state
@@ -1247,16 +1671,36 @@ class PublishQueue:
                         pause_reason = ?,
                         paused_platform = ?,
                         paused_at = COALESCE(paused_at, ?),
+                        pause_kind = ?,
+                        effective_daily_cap = ?,
+                        throttled_by_platform = ?,
+                        throttle_reason = ?,
+                        clean_days_at_cap = 0,
+                        last_cap_eval_date = ?,
+                        last_error_date = ?,
                         updated_at = ?
                     WHERE id = 1
                     """,
-                    (str(error), platform, now_iso, now_iso),
+                    (
+                        str(error),
+                        platform,
+                        now_iso,
+                        eff_pause_kind,
+                        new_eff_cap,
+                        throttled_by,
+                        throttle_reason,
+                        today_local_str,
+                        today_local_str,
+                        now_iso,
+                    ),
                 )
                 updated = conn.execute(
                     "SELECT * FROM publish_queue WHERE job_id = ?",
                     (job_id,),
                 ).fetchone()
-                state = self._build_publisher_state(conn)
+                state = self._build_publisher_state(
+                    conn, max_per_day=configured_max, now=current_now, local_tz=tz
+                )
                 conn.execute("COMMIT")
                 assert updated is not None
                 return _row_to_item(updated), state

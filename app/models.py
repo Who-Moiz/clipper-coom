@@ -178,6 +178,12 @@ class PublisherState(BaseModel):
     next_scheduled_clip_id: str | None = None
     published_today: int = 0
     publish_max_per_day: int = 14
+    effective_daily_cap: int = 14
+    throttled_by_platform: str | None = None
+    throttle_reason: str | None = None
+    pause_kind: str | None = None
+    clean_days_at_cap: int = 0
+    last_cap_eval_date: str | None = None
     daily_cap_reached: bool = False
     daily_cap_override_date: str | None = None
     updated_at: str = ""

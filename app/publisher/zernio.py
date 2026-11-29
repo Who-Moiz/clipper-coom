@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -22,10 +22,25 @@ def is_retryable_status(status_code: int) -> bool:
     return status_code in (408, 429) or 500 <= status_code < 600
 
 
+_ACCOUNT_RESTRICTION_PHRASES = (
+    "restricted from posting",
+    "account has been restricted",
+    "account-level error",
+    "check your tiktok account status",
+    "suspended",
+    "banned",
+)
+
 _QUOTA_ERROR_PHRASES = (
+    "429",
+    "daily upload limit",
+    "doesn't have enough quota",
+    "does not have enough quota",
+    "doesn\u2019t have enough quota",
     "quota",
     "rate limit",
     "rate_limit",
+    "rate_limit_exceeded",
     "ratelimit",
     "daily limit",
     "daily_limit",
@@ -34,17 +49,32 @@ _QUOTA_ERROR_PHRASES = (
     "limit exceeded",
     "too many requests",
     "quotaexceeded",
+    "spam_risk_too_many_posts",
+    "spam_risk_too_many_pending_share",
+    "reached_active_user_cap",
+    "exceeded the number of videos",
 )
 
 
-def is_quota_error_message(message: str | None, *, status_code: int | None = None) -> bool:
-    """Return True if an HTTP status or Zernio platform error indicates daily quota / rate limits."""
+def classify_publish_halt_error(
+    message: str | None,
+    *,
+    status_code: int | None = None,
+) -> Literal["account_restricted", "quota"] | None:
+    """Classify per-platform or HTTP errors into 'account_restricted', 'quota', or None."""
+    lower = str(message or "").lower()
+    if lower and any(phrase in lower for phrase in _ACCOUNT_RESTRICTION_PHRASES):
+        return "account_restricted"
     if status_code == 429:
-        return True
-    if not message:
-        return False
-    lower = str(message).lower()
-    return any(phrase in lower for phrase in _QUOTA_ERROR_PHRASES)
+        return "quota"
+    if lower and any(phrase in lower for phrase in _QUOTA_ERROR_PHRASES):
+        return "quota"
+    return None
+
+
+def is_quota_error_message(message: str | None, *, status_code: int | None = None) -> bool:
+    """Return True if an HTTP status or Zernio platform error indicates quota or account-restriction halt."""
+    return classify_publish_halt_error(message, status_code=status_code) is not None
 
 
 def _sanitize_hashtag(raw: str) -> str | None:
@@ -141,16 +171,19 @@ class ZernioPublishError(RuntimeError):
         retryable: bool,
         status_code: int | None = None,
         is_quota_error: bool | None = None,
+        pause_kind: str | None = None,
         platform: str | None = None,
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
         self.platform = platform
+        detected_kind = classify_publish_halt_error(message, status_code=status_code)
+        self.pause_kind = pause_kind if pause_kind is not None else detected_kind
         self.is_quota_error = (
             is_quota_error
             if is_quota_error is not None
-            else is_quota_error_message(message, status_code=status_code)
+            else (self.pause_kind is not None)
         )
 
 
@@ -422,20 +455,40 @@ class ZernioClient:
             for entry in raw_platform_entries:
                 if isinstance(entry, dict) and entry.get("platform"):
                     by_platform[str(entry["platform"]).strip().lower()] = entry
+        elif isinstance(raw_platform_entries, dict):
+            for plat_k, entry in raw_platform_entries.items():
+                if isinstance(entry, dict):
+                    by_platform[str(plat_k).strip().lower()] = entry
+        raw_pr_map = post_obj.get("platformResults")
+        if isinstance(raw_pr_map, dict):
+            for plat_k, entry in raw_pr_map.items():
+                if isinstance(entry, dict) and str(plat_k).strip().lower() not in by_platform:
+                    by_platform[str(plat_k).strip().lower()] = entry
 
         platform_results: dict[str, dict[str, Any]] = {}
         for platform in target_platforms:
             entry = by_platform.get(platform, {})
-            entry_status = str(entry.get("status") or "published").strip().lower()
-            if entry_status in {"failed", "error"}:
-                err_msg = str(entry.get("error") or entry.get("message") or "Zernio platform publish failed")
-                is_quota = is_quota_error_message(err_msg)
+            has_error = bool(entry.get("error") or entry.get("errorMessage"))
+            entry_status = str(entry.get("status") or ("failed" if has_error else "published")).strip().lower()
+            if entry_status in {"failed", "error", "rejected"} or has_error:
+                err_msg = str(
+                    entry.get("error")
+                    or entry.get("errorMessage")
+                    or entry.get("message")
+                    or "Zernio platform publish failed"
+                )
+                raw_code = entry.get("statusCode") or entry.get("status_code") or entry.get("code")
+                entry_code = int(raw_code) if isinstance(raw_code, int) else None
+                halt_kind = classify_publish_halt_error(err_msg, status_code=entry_code)
+                is_halt = halt_kind is not None
                 platform_results[platform] = {
                     "provider": self.provider_label,
                     "status": "failed",
                     "error": err_msg,
-                    "retryable": is_quota,
-                    "quota_error": is_quota,
+                    "retryable": halt_kind == "quota",
+                    "quota_error": is_halt,
+                    "pause_kind": halt_kind,
+                    "status_code": entry_code,
                     "platform": platform,
                     "post_id": post_id,
                     "account_id": account_map[platform],

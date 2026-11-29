@@ -205,7 +205,9 @@
             </p>
           </div>
           <div class="panel-actions">
-            <span id="daily-cap-badge" class="count-badge" title="Live clips published today vs daily cap">Published Today: 0 / 14</span>
+            <span id="daily-cap-badge" class="count-badge" title="Live clips published today vs active daily cap">Published Today: 0 / 14</span>
+            <span id="adaptive-cap-badge" class="pill pill-warn hidden" title="Adaptive cross-platform cap active due to platform quota or spam limits"></span>
+            <button id="reset-adaptive-cap-btn" type="button" class="btn btn-ghost btn-sm hidden" title="Manually restore daily cap back to configured max">Reset Cap</button>
             <span id="queue-count" class="count-badge">0 items</span>
             <button id="process-queue-btn" type="button" class="btn btn-secondary">Publish Next Clip</button>
             <button id="force-publish-btn" type="button" class="btn btn-warn" title="Bypass daily cap and drip timer to publish next clip now (resets timer to 30-120m)" disabled>Force Publish Next</button>

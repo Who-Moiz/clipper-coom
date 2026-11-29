@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     PUBLISH_MAX_DELAY_MINUTES: int = Field(default=140, ge=0)
     FORCE_PUBLISH_MIN_DELAY_MINUTES: int = Field(default=30, ge=0)
     FORCE_PUBLISH_MAX_DELAY_MINUTES: int = Field(default=120, ge=0)
+    ADAPTIVE_CAP_ENABLED: bool = True
+    ADAPTIVE_CAP_MIN_DAILY: int = Field(default=3, ge=1)
+    ADAPTIVE_CAP_RECOVERY_CLEAN_DAYS: int = Field(default=2, ge=1)
+    ADAPTIVE_CAP_RECOVERY_STEP: int = Field(default=3, ge=1)
     SMART_SCHEDULER_ENABLED: bool = True
     SMART_SCHEDULER_MIN_SAMPLES: int = Field(default=12, ge=0)
 

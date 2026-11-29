@@ -2238,3 +2238,390 @@ def test_force_publish_next_preserves_clip_and_pauses_on_platform_quota(
         assert flags["z2_posts"] == 1
         assert flags["z1_posts"] == 2
         assert not v15.exists()
+
+
+def test_http_207_partial_account_restriction_pauses_and_never_auto_unpauses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=True,
+        PUBLISH_MAX_PER_DAY=14,
+        ADAPTIVE_CAP_ENABLED=True,
+        ZERNIO_API_KEY="z_pri",
+        ZERNIO_API_KEY_2="z_sec",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        ZERNIO_TIKTOK_ID="acc_tt",
+        ZERNIO_INSTAGRAM_ID="acc_ig",
+        ZERNIO_YOUTUBE_ID="acc_yt",
+        ZERNIO_FACEBOOK_ID="acc_fb",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    v1 = _create_dummy_video(settings.OUTPUT_DIR / "rest_1.mp4")
+    v2 = _create_dummy_video(settings.OUTPUT_DIR / "rest_2.mp4")
+    c1 = service.queue.enqueue(
+        clip_id="rest-1", video_path=str(v1), caption="Restricted 1", platforms=DEFAULT_PUBLISH_PLATFORMS, dry_run=False
+    )
+    c2 = service.queue.enqueue(
+        clip_id="rest-2", video_path=str(v2), caption="Restricted 2", platforms=DEFAULT_PUBLISH_PLATFORMS, dry_run=False
+    )
+
+    flags = {"restricted": True, "z1_calls": 0, "z2_calls": 0}
+
+    def _pri_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200,
+                json={"uploadUrl": "https://r2.pri/up", "publicUrl": "https://cdn.zernio.com/pri.mp4"},
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if str(request.url).endswith("/posts"):
+            flags["z1_calls"] += 1
+            if flags["restricted"]:
+                return httpx.Response(
+                    207,
+                    json={
+                        "post": {
+                            "_id": "z1_207_rest",
+                            "platforms": [
+                                {"platform": "instagram", "status": "published", "platformPostId": "ig_ok"},
+                                {
+                                    "platform": "tiktok",
+                                    "status": "failed",
+                                    "error": "This TikTok account has been restricted from posting",
+                                },
+                            ],
+                        }
+                    },
+                )
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "z1_ok",
+                        "platforms": [{"platform": "tiktok", "status": "published", "platformPostId": "tt_ok"}],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200,
+                json={"uploadUrl": "https://r2.sec/up", "publicUrl": "https://cdn.zernio.com/sec.mp4"},
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if str(request.url).endswith("/posts"):
+            flags["z2_calls"] += 1
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "z2_ok",
+                        "platforms": [
+                            {"platform": "youtube", "status": "published", "platformPostId": "yt_ok"},
+                            {"platform": "facebook", "status": "published", "platformPostId": "fb_ok"},
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_pri_handler)) as z1_http,
+        httpx.Client(transport=httpx.MockTransport(_sec_handler)) as z2_http,
+    ):
+        pub = MultiPlatformPublisher(
+            settings=settings,
+            zernio_client=ZernioClient(
+                settings=settings,
+                client=z1_http,
+                api_key=settings.ZERNIO_API_KEY,
+                provider_label="zernio",
+            ),
+            zernio_secondary_client=ZernioClient(
+                settings=settings,
+                client=z2_http,
+                api_key=settings.ZERNIO_API_KEY_2,
+                provider_label="zernio_2",
+            ),
+        )
+        monkeypatch.setattr("app.service.MultiPlatformPublisher", lambda *a, **kw: pub)
+
+        d1 = datetime(2026, 3, 18, 15, 0, 0, tzinfo=timezone.utc)
+        res, _ = service.process_queue(dry_run=False, now=d1, local_tz=timezone.utc)
+        assert len(res) == 1
+        assert res[0].job_id == c1.job_id
+        assert res[0].status == "partial"
+        assert res[0].platform_results["youtube"]["status"] == "published"
+        assert res[0].platform_results["facebook"]["status"] == "published"
+        assert res[0].platform_results["instagram"]["status"] == "published"
+        assert res[0].platform_results["tiktok"]["status"] == "failed"
+        assert v1.is_file(), "Clip 1 MP4 must remain intact on HTTP 207 account restriction"
+        assert service.queue.get(c2.job_id).status == "pending"  # type: ignore[union-attr]
+
+        st1 = service.get_publisher_state(now=d1, local_tz=timezone.utc)
+        assert st1.publish_paused is True
+        assert st1.pause_kind == "account_restricted"
+        assert st1.paused_platform == "tiktok"
+        assert st1.effective_daily_cap == 14
+
+        # Midnight rollover MUST NOT auto-unpause account restrictions.
+        d2 = datetime(2026, 3, 19, 12, 0, 0, tzinfo=timezone.utc)
+        assert service.scheduler_tick(now=d2, local_tz=timezone.utc) == []
+        st2 = service.get_publisher_state(now=d2, local_tz=timezone.utc)
+        assert st2.publish_paused is True
+        assert st2.pause_kind == "account_restricted"
+
+        with pytest.raises(PublishForceError):
+            service.force_publish_next(dry_run=False, now=d2, local_tz=timezone.utc)
+
+        # Explicit user resume clears pause cleanly and retries ONLY TikTok without double-posting others.
+        flags["restricted"] = False
+        service.resume_publishing(now=d2 + timedelta(minutes=5), local_tz=timezone.utc)
+        res_ok, _ = service.process_queue(
+            dry_run=False,
+            now=d2 + timedelta(minutes=5),
+            delay_fn=lambda lo, hi: lo,
+            local_tz=timezone.utc,
+        )
+        assert len(res_ok) == 1
+        assert res_ok[0].status == "published"
+        assert flags["z2_calls"] == 1
+        assert flags["z1_calls"] == 2
+        assert not v1.exists()
+
+
+def test_adaptive_cap_207_throttles_widens_drip_auto_unpauses_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=True,
+        PUBLISH_MAX_PER_DAY=14,
+        PUBLISH_MIN_DELAY_MINUTES=90,
+        PUBLISH_MAX_DELAY_MINUTES=140,
+        ADAPTIVE_CAP_ENABLED=True,
+        ADAPTIVE_CAP_MIN_DAILY=3,
+        ADAPTIVE_CAP_RECOVERY_CLEAN_DAYS=2,
+        ADAPTIVE_CAP_RECOVERY_STEP=3,
+        SMART_SCHEDULER_ENABLED=True,
+        ZERNIO_API_KEY="z_pri",
+        ZERNIO_API_KEY_2="z_sec",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        ZERNIO_TIKTOK_ID="acc_tt",
+        ZERNIO_INSTAGRAM_ID="acc_ig",
+        ZERNIO_YOUTUBE_ID="acc_yt",
+        ZERNIO_FACEBOOK_ID="acc_fb",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    d1_seed = datetime(2026, 3, 10, 9, 0, 0, tzinfo=timezone.utc)
+    for idx in range(1, 6):
+        seeded = service.queue.enqueue(
+            clip_id=f"adap-seed-{idx}",
+            video_path=str(_create_dummy_video(settings.OUTPUT_DIR / f"as_{idx}.mp4")),
+            caption=f"Seed {idx}",
+            platforms=DEFAULT_PUBLISH_PLATFORMS,
+            dry_run=False,
+        )
+        service.queue.mark_succeeded(
+            seeded.job_id,
+            external_post_id=f"as_ext_{idx}",
+            dry_run=False,
+            platform_results={
+                p: {"provider": "zernio", "status": "published", "post_id": f"{p}_{idx}"}
+                for p in DEFAULT_PUBLISH_PLATFORMS
+            },
+            now=d1_seed + timedelta(minutes=idx * 10),
+        )
+
+    items = []
+    videos = []
+    for idx in range(6, 13):
+        vp = _create_dummy_video(settings.OUTPUT_DIR / f"ac_{idx}.mp4")
+        videos.append(vp)
+        items.append(
+            service.queue.enqueue(
+                clip_id=f"adap-{idx}",
+                video_path=str(vp),
+                caption=f"Adaptive {idx}",
+                platforms=DEFAULT_PUBLISH_PLATFORMS,
+                dry_run=False,
+            )
+        )
+
+    flags = {"spam_207": True}
+
+    def _pri_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200,
+                json={"uploadUrl": "https://r2.pri/up", "publicUrl": "https://cdn.zernio.com/pri.mp4"},
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if flags["spam_207"]:
+            return httpx.Response(
+                207,
+                json={
+                    "post": {
+                        "_id": "z1_207_spam",
+                        "platforms": [
+                            {"platform": "instagram", "status": "published", "platformPostId": "ig_s"},
+                            {
+                                "platform": "tiktok",
+                                "status": "failed",
+                                "error": "spam_risk_too_many_posts: daily upload limit reached",
+                            },
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(
+            201,
+            json={
+                "post": {
+                    "_id": "z1_ok",
+                    "platforms": [
+                        {"platform": "tiktok", "status": "published", "platformPostId": "tt_ok"},
+                        {"platform": "instagram", "status": "published", "platformPostId": "ig_ok"},
+                    ],
+                }
+            },
+        )
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200,
+                json={"uploadUrl": "https://r2.sec/up", "publicUrl": "https://cdn.zernio.com/sec.mp4"},
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        return httpx.Response(
+            201,
+            json={
+                "post": {
+                    "_id": "z2_ok",
+                    "platforms": [
+                        {"platform": "youtube", "status": "published", "platformPostId": "yt_ok"},
+                        {"platform": "facebook", "status": "published", "platformPostId": "fb_ok"},
+                    ],
+                }
+            },
+        )
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_pri_handler)) as z1_http,
+        httpx.Client(transport=httpx.MockTransport(_sec_handler)) as z2_http,
+    ):
+        pub = MultiPlatformPublisher(
+            settings=settings,
+            zernio_client=ZernioClient(
+                settings=settings,
+                client=z1_http,
+                api_key=settings.ZERNIO_API_KEY,
+                provider_label="zernio",
+            ),
+            zernio_secondary_client=ZernioClient(
+                settings=settings,
+                client=z2_http,
+                api_key=settings.ZERNIO_API_KEY_2,
+                provider_label="zernio_2",
+            ),
+        )
+        monkeypatch.setattr("app.service.MultiPlatformPublisher", lambda *a, **kw: pub)
+
+        # Day 1 (2026-03-10): Clip 6 hits spam_risk_too_many_posts -> lowers effective cap to safe count 5.
+        d1_err = datetime(2026, 3, 10, 15, 0, 0, tzinfo=timezone.utc)
+        res6, _ = service.process_queue(dry_run=False, now=d1_err, local_tz=timezone.utc)
+        assert len(res6) == 1 and res6[0].status == "partial"
+        assert videos[0].is_file()
+
+        st_d1 = service.get_publisher_state(now=d1_err, local_tz=timezone.utc)
+        assert st_d1.publish_paused is True
+        assert st_d1.pause_kind == "quota"
+        assert st_d1.effective_daily_cap == 5
+        assert st_d1.throttled_by_platform == "tiktok"
+        assert st_d1.clean_days_at_cap == 0
+
+        # Day 2 (2026-03-11 00:05): midnight rollover auto-unpauses quota pause & schedules morning peak 11:10.
+        flags["spam_207"] = False
+        d2_midnight = datetime(2026, 3, 11, 0, 5, 0, tzinfo=timezone.utc)
+        assert service.scheduler_tick(now=d2_midnight, local_tz=timezone.utc, jitter_fn=lambda lo, hi: 10) == []
+        st_d2_am = service.get_publisher_state(now=d2_midnight, local_tz=timezone.utc)
+        assert st_d2_am.publish_paused is False
+        assert st_d2_am.pause_kind is None
+        assert st_d2_am.effective_daily_cap == 5
+        assert st_d2_am.next_scheduled_at == datetime(2026, 3, 11, 11, 10, 0, tzinfo=timezone.utc).isoformat()
+
+        # Publish 5 clips across Day 2 using widened adaptive spacing (~168m -> 151..193m vs normal 90..140m).
+        observed_bounds: list[tuple[int, int]] = []
+
+        def _cap_delay(lo: int, hi: int) -> int:
+            observed_bounds.append((lo, hi))
+            return lo
+
+        tick_t = datetime(2026, 3, 11, 11, 10, 0, tzinfo=timezone.utc)
+        d2_published = []
+        for idx in range(5):
+            r = service.scheduler_tick(
+                now=tick_t,
+                local_tz=timezone.utc,
+                delay_fn=_cap_delay,
+                jitter_fn=lambda lo, hi: 0,
+            )
+            assert len(r) == 1 and r[0].status == "published"
+            d2_published.append(r[0].clip_id)
+            st_mid = service.get_publisher_state(now=tick_t, local_tz=timezone.utc)
+            if idx < 4:
+                assert observed_bounds[-1] == (151 * 60, 193 * 60)
+                assert st_mid.next_scheduled_at is not None
+                tick_t = datetime.fromisoformat(st_mid.next_scheduled_at)
+
+        assert d2_published == ["adap-6", "adap-7", "adap-8", "adap-9", "adap-10"]
+        st_d2_end = service.get_publisher_state(now=tick_t, local_tz=timezone.utc)
+        assert st_d2_end.published_today == 5
+        assert st_d2_end.effective_daily_cap == 5
+        assert st_d2_end.daily_cap_reached is True
+        # Clip 11 is held synchronized across all 4 platforms at the adapted 5/day limit.
+        assert service.scheduler_tick(now=tick_t + timedelta(hours=3), local_tz=timezone.utc) == []
+        assert service.queue.get(items[5].job_id).status == "pending"  # type: ignore[union-attr]
+
+    # Clean-day rollover recovery: 5 -> 8 -> 11 -> 14 (2 clean days per step).
+    d3 = datetime(2026, 3, 12, 12, 0, 0, tzinfo=timezone.utc)
+    st_d3 = service.evaluate_daily_rollover(now=d3, local_tz=timezone.utc)
+    assert st_d3.clean_days_at_cap == 1 and st_d3.effective_daily_cap == 5
+
+    d4 = datetime(2026, 3, 13, 12, 0, 0, tzinfo=timezone.utc)
+    st_d4 = service.evaluate_daily_rollover(now=d4, local_tz=timezone.utc)
+    assert st_d4.effective_daily_cap == 8 and st_d4.clean_days_at_cap == 0
+
+    service.evaluate_daily_rollover(now=datetime(2026, 3, 14, 12, 0, 0, tzinfo=timezone.utc), local_tz=timezone.utc)
+    st_d6 = service.evaluate_daily_rollover(
+        now=datetime(2026, 3, 15, 12, 0, 0, tzinfo=timezone.utc), local_tz=timezone.utc
+    )
+    assert st_d6.effective_daily_cap == 11 and st_d6.clean_days_at_cap == 0
+
+    service.evaluate_daily_rollover(now=datetime(2026, 3, 16, 12, 0, 0, tzinfo=timezone.utc), local_tz=timezone.utc)
+    st_d8 = service.evaluate_daily_rollover(
+        now=datetime(2026, 3, 17, 12, 0, 0, tzinfo=timezone.utc), local_tz=timezone.utc
+    )
+    assert st_d8.effective_daily_cap == 14
+    assert st_d8.throttled_by_platform is None
+    assert st_d8.throttle_reason is None

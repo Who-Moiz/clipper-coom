@@ -961,6 +961,10 @@ class PipelineService:
                     force_min_delay_minutes=effective_settings.FORCE_PUBLISH_MIN_DELAY_MINUTES,
                     force_max_delay_minutes=effective_settings.FORCE_PUBLISH_MAX_DELAY_MINUTES,
                     max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
+                    adaptive_cap_enabled=effective_settings.ADAPTIVE_CAP_ENABLED,
+                    adaptive_cap_min_daily=effective_settings.ADAPTIVE_CAP_MIN_DAILY,
+                    adaptive_cap_recovery_clean_days=effective_settings.ADAPTIVE_CAP_RECOVERY_CLEAN_DAYS,
+                    adaptive_cap_recovery_step=effective_settings.ADAPTIVE_CAP_RECOVERY_STEP,
                     smart_scheduler_enabled=effective_settings.SMART_SCHEDULER_ENABLED,
                     optimal_hours=optimal_hours,
                     now=now,
@@ -1025,6 +1029,10 @@ class PipelineService:
                     force_min_delay_minutes=effective_settings.FORCE_PUBLISH_MIN_DELAY_MINUTES,
                     force_max_delay_minutes=effective_settings.FORCE_PUBLISH_MAX_DELAY_MINUTES,
                     max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
+                    adaptive_cap_enabled=effective_settings.ADAPTIVE_CAP_ENABLED,
+                    adaptive_cap_min_daily=effective_settings.ADAPTIVE_CAP_MIN_DAILY,
+                    adaptive_cap_recovery_clean_days=effective_settings.ADAPTIVE_CAP_RECOVERY_CLEAN_DAYS,
+                    adaptive_cap_recovery_step=effective_settings.ADAPTIVE_CAP_RECOVERY_STEP,
                     smart_scheduler_enabled=effective_settings.SMART_SCHEDULER_ENABLED,
                     optimal_hours=optimal_hours,
                     force=True,
@@ -1045,6 +1053,42 @@ class PipelineService:
         """Reset a publish queue item for immediate retry."""
         return self.queue.reset_for_retry(job_id)
 
+    def evaluate_daily_rollover(
+        self,
+        *,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+        jitter_fn: Any = None,
+    ) -> PublisherState:
+        """Evaluate midnight rollover recovery (auto-unpause quota & step up throttled cap)."""
+        tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+        optimal_hours = self._resolve_scheduler_optimal_hours(local_tz=tz)
+        return self.queue.evaluate_daily_rollover(
+            now=now,
+            max_per_day=self.settings.PUBLISH_MAX_PER_DAY,
+            adaptive_cap_enabled=self.settings.ADAPTIVE_CAP_ENABLED,
+            recovery_clean_days=self.settings.ADAPTIVE_CAP_RECOVERY_CLEAN_DAYS,
+            recovery_step=self.settings.ADAPTIVE_CAP_RECOVERY_STEP,
+            optimal_hours=optimal_hours,
+            local_tz=tz,
+            jitter_fn=jitter_fn,
+        )
+
+    def reset_adaptive_cap(
+        self,
+        *,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> PublisherState:
+        """Manually restore effective_daily_cap back to configured PUBLISH_MAX_PER_DAY."""
+        state = self.queue.reset_adaptive_cap(
+            max_per_day=self.settings.PUBLISH_MAX_PER_DAY,
+            now=now,
+            local_tz=local_tz,
+        )
+        logger.info("Adaptive daily cap manually reset to %s/day.", self.settings.PUBLISH_MAX_PER_DAY)
+        return state
+
     def trigger_publish_scheduler(self, *, now: datetime | None = None, local_tz: tzinfo | None = None) -> bool:
         """Wake drip publish scheduler immediately if live mode is active and not paused, capped, or cooling down."""
         if self.settings.DRY_RUN:
@@ -1053,11 +1097,11 @@ class PipelineService:
         if current_now.tzinfo is None:
             current_now = current_now.replace(tzinfo=timezone.utc)
 
-        pub_state = self.get_publisher_state(now=current_now, local_tz=local_tz)
+        tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+        pub_state = self.evaluate_daily_rollover(now=current_now, local_tz=tz)
         if pub_state.publish_paused:
             return False
         if pub_state.daily_cap_reached:
-            tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
             local_now = current_now.astimezone(tz)
             tomorrow_start_utc = (
                 datetime(local_now.year, local_now.month, local_now.day, 0, 0, 0, tzinfo=tz) + timedelta(days=1)
@@ -1084,11 +1128,29 @@ class PipelineService:
         self._scheduler_wake_event.set()
         return True
 
-    def scheduler_tick(self, now: datetime | None = None) -> list[PublishItem]:
-        """Run a single non-paused drip-publish check and process one due item if ready."""
-        if self.queue.get_publisher_state().publish_paused:
+    def scheduler_tick(
+        self,
+        now: datetime | None = None,
+        *,
+        local_tz: tzinfo | None = None,
+        delay_fn: Any = None,
+        jitter_fn: Any = None,
+    ) -> list[PublishItem]:
+        """Evaluate daily rollover recovery and run one non-paused drip-publish cycle if due."""
+        current_now = now if now is not None else datetime.now(timezone.utc)
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+        pub_state = self.evaluate_daily_rollover(now=current_now, local_tz=tz, jitter_fn=jitter_fn)
+        if pub_state.publish_paused:
             return []
-        processed, _ = self.process_queue(max_items=1, now=now)
+        processed, _ = self.process_queue(
+            max_items=1,
+            now=current_now,
+            delay_fn=delay_fn,
+            jitter_fn=jitter_fn,
+            local_tz=tz,
+        )
         return processed
 
     def enqueue_source_links(self, request: SourceQueueSubmitRequest) -> list[SourceQueueItem]:

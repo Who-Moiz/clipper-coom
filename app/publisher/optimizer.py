@@ -278,3 +278,62 @@ def compute_tomorrow_first_optimal_slot(
     )
     min_allowed_utc = utc_now + timedelta(seconds=max(0, int(min_delay_seconds)))
     return max(_to_utc(target_local), min_allowed_utc)
+
+
+def compute_today_morning_peak_slot(
+    now_utc: datetime,
+    *,
+    optimal_hours: Sequence[int],
+    local_tz: tzinfo | None = None,
+    jitter_minutes: int | None = None,
+    jitter_fn: Callable[[int, int], int] | None = None,
+) -> datetime:
+    """Schedule today's morning optimal hour + jitter (or next optimal slot if morning already passed)."""
+    utc_now = _to_utc(now_utc)
+    tz = _resolve_local_tz(local_tz)
+    local_now = utc_now.astimezone(tz)
+    hours = sorted({int(h) for h in optimal_hours if 0 <= int(h) <= 23}) or list(DEFAULT_OPTIMAL_HOURS)
+
+    today_date = local_now.date()
+    first_hour = hours[0]
+    j_mins = _resolve_jitter_minutes(jitter_minutes=jitter_minutes, jitter_fn=jitter_fn)
+    morning_local = datetime(
+        today_date.year,
+        today_date.month,
+        today_date.day,
+        first_hour,
+        j_mins,
+        0,
+        tzinfo=tz,
+    )
+    morning_utc = _to_utc(morning_local)
+    if morning_utc > utc_now:
+        return morning_utc
+    return find_next_optimal_slot(
+        utc_now,
+        optimal_hours=hours,
+        min_allowed_utc=utc_now,
+        local_tz=tz,
+        jitter_minutes=jitter_minutes,
+        jitter_fn=jitter_fn,
+    )
+
+
+def compute_adaptive_drip_bounds_minutes(
+    normal_min_minutes: int,
+    normal_max_minutes: int,
+    *,
+    effective_daily_cap: int,
+    max_per_day: int,
+    active_hours_per_day: float = 14.0,
+) -> tuple[int, int]:
+    """Widen drip interval cleanly across active peak hours when effective_daily_cap < max_per_day."""
+    base_min = max(0, min(int(normal_min_minutes), int(normal_max_minutes)))
+    base_max = max(base_min, max(int(normal_min_minutes), int(normal_max_minutes)))
+    if max_per_day <= 0 or effective_daily_cap <= 0 or effective_daily_cap >= max_per_day:
+        return base_min, base_max
+
+    avg_gap = (max(1.0, float(active_hours_per_day)) * 60.0) / float(effective_daily_cap)
+    widened_min = max(base_min, int(round(avg_gap * 0.90)))
+    widened_max = max(base_max, widened_min, int(round(avg_gap * 1.15)))
+    return widened_min, widened_max

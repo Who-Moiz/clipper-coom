@@ -12,12 +12,13 @@ from app.config import Settings, get_settings
 from app.models import PublishItem
 from app.publisher.optimizer import (
     DEFAULT_OPTIMAL_HOURS,
+    compute_adaptive_drip_bounds_minutes,
     compute_tomorrow_first_optimal_slot,
     find_next_optimal_slot,
     parse_timestamp_utc,
 )
 from app.publisher.queue import PublishQueue
-from app.publisher.zernio import ZernioClient, ZernioPublishError, is_quota_error_message
+from app.publisher.zernio import ZernioClient, ZernioPublishError, classify_publish_halt_error
 
 logger = logging.getLogger(__name__)
 
@@ -97,26 +98,31 @@ class MultiPlatformPublisher:
         except ZernioPublishError as exc:
             logger.error("%s provider failed for job %s (%s): %s", provider_name, item.job_id, targets, exc)
             provider_responses[f"{provider_name}_error"] = str(exc)
+            halt_kind = exc.pause_kind or classify_publish_halt_error(str(exc), status_code=exc.status_code)
+            is_halt = bool(exc.is_quota_error or halt_kind is not None)
             for target in targets:
                 merged_results[target] = {
                     "provider": provider_name,
                     "status": "failed",
                     "error": str(exc),
                     "retryable": exc.retryable,
-                    "quota_error": bool(exc.is_quota_error),
+                    "quota_error": is_halt,
+                    "pause_kind": halt_kind or ("quota" if is_halt else None),
                     "status_code": exc.status_code,
                 }
         except Exception as exc:
             logger.exception("Unexpected %s failure for job %s (%s)", provider_name, item.job_id, targets)
             provider_responses[f"{provider_name}_error"] = str(exc)
-            is_quota = is_quota_error_message(str(exc))
+            halt_kind = classify_publish_halt_error(str(exc), status_code=getattr(exc, "status_code", None))
+            is_halt = halt_kind is not None
             for target in targets:
                 merged_results[target] = {
                     "provider": provider_name,
                     "status": "failed",
                     "error": str(exc),
-                    "retryable": is_quota,
-                    "quota_error": is_quota,
+                    "retryable": halt_kind == "quota",
+                    "quota_error": is_halt,
+                    "pause_kind": halt_kind,
                 }
 
     def publish(self, item: PublishItem) -> dict[str, Any]:
@@ -170,7 +176,15 @@ class MultiPlatformPublisher:
 
         quota_hit_after_secondary = any(
             merged_results.get(p, {}).get("status") == "failed"
-            and bool(merged_results.get(p, {}).get("quota_error"))
+            and (
+                bool(merged_results.get(p, {}).get("quota_error"))
+                or bool(merged_results.get(p, {}).get("pause_kind"))
+                or classify_publish_halt_error(
+                    str(merged_results.get(p, {}).get("error") or ""),
+                    status_code=merged_results.get(p, {}).get("status_code"),
+                )
+                is not None
+            )
             for p in secondary_targets
         )
 
@@ -191,16 +205,19 @@ class MultiPlatformPublisher:
         failed = [p for p in requested if merged_results.get(p, {}).get("status") == "failed"]
         any_retryable = any(bool(merged_results.get(p, {}).get("retryable")) for p in failed)
 
-        quota_platforms = [
-            p
-            for p in failed
-            if bool(merged_results.get(p, {}).get("quota_error"))
-            or is_quota_error_message(
-                str(merged_results.get(p, {}).get("error") or ""),
-                status_code=merged_results.get(p, {}).get("status_code"),
+        quota_platforms: list[str] = []
+        halt_kinds: list[str] = []
+        for p in failed:
+            info = merged_results.get(p, {})
+            detected_kind = info.get("pause_kind") or classify_publish_halt_error(
+                str(info.get("error") or ""),
+                status_code=info.get("status_code"),
             )
-        ]
+            if bool(info.get("quota_error")) or detected_kind is not None:
+                quota_platforms.append(p)
+                halt_kinds.append(str(detected_kind or "quota"))
         quota_hit = bool(quota_platforms)
+        pause_kind = "account_restricted" if "account_restricted" in halt_kinds else ("quota" if quota_hit else None)
         paused_platform = ", ".join(quota_platforms) if quota_platforms else None
         quota_reason = (
             "; ".join(f"{p}: {merged_results[p].get('error')}" for p in quota_platforms)
@@ -233,6 +250,7 @@ class MultiPlatformPublisher:
             "all_failed": bool(failed and not succeeded),
             "retryable": any_retryable,
             "quota_hit": quota_hit,
+            "pause_kind": pause_kind,
             "quota_platforms": quota_platforms,
             "paused_platform": paused_platform,
             "quota_reason": quota_reason,
@@ -242,42 +260,45 @@ class MultiPlatformPublisher:
         }
 
 
-def _extract_result_quota_info(result: dict[str, Any]) -> tuple[bool, str | None, str]:
+def _extract_result_quota_info(result: dict[str, Any]) -> tuple[bool, str | None, str, str | None]:
     platform_results = result.get("platform_results")
     if isinstance(platform_results, dict):
-        q_plats = [
-            str(plat)
-            for plat, info in platform_results.items()
-            if isinstance(info, dict)
-            and info.get("status") == "failed"
-            and (
-                bool(info.get("quota_error"))
-                or is_quota_error_message(
-                    str(info.get("error") or ""),
-                    status_code=info.get("status_code"),
-                )
+        q_plats: list[str] = []
+        kinds: list[str] = []
+        for plat, info in platform_results.items():
+            if not isinstance(info, dict):
+                continue
+            status_val = str(info.get("status") or "").strip().lower()
+            err_text = str(info.get("error") or info.get("message") or "")
+            if status_val not in {"failed", "error", "rejected"} and not err_text:
+                continue
+            detected_kind = info.get("pause_kind") or classify_publish_halt_error(
+                err_text,
+                status_code=info.get("status_code"),
             )
-        ]
+            if bool(info.get("quota_error")) or detected_kind is not None:
+                q_plats.append(str(plat))
+                kinds.append(str(detected_kind or "quota"))
         if q_plats:
             reason = "; ".join(
-                f"{p}: {platform_results[p].get('error')}"
+                f"{p}: {platform_results[p].get('error') or platform_results[p].get('message')}"
                 for p in q_plats
                 if isinstance(platform_results.get(p), dict)
             )
-            return True, ", ".join(q_plats), reason or "Daily publish quota reached"
+            final_kind = "account_restricted" if "account_restricted" in kinds else "quota"
+            return True, ", ".join(q_plats), reason or "Daily publish quota reached", final_kind
 
-    if result.get("quota_hit"):
+    top_reason = str(result.get("quota_reason") or result.get("error_summary") or result.get("error") or "")
+    top_kind = result.get("pause_kind") or classify_publish_halt_error(top_reason)
+    if result.get("quota_hit") or top_kind is not None:
         return (
             True,
             result.get("paused_platform"),
-            str(result.get("quota_reason") or result.get("error_summary") or "Daily publish quota reached"),
+            top_reason or "Daily publish quota reached",
+            str(top_kind or "quota"),
         )
 
-    err_summary = str(result.get("error_summary") or "")
-    if is_quota_error_message(err_summary):
-        return True, result.get("paused_platform"), err_summary
-
-    return False, None, ""
+    return False, None, "", None
 
 
 def _resolve_local_tz(local_tz: tzinfo | None = None) -> tzinfo:
@@ -354,6 +375,10 @@ def process_queue_batch(
     force_min_delay_minutes: int | None = None,
     force_max_delay_minutes: int | None = None,
     max_per_day: int | None = None,
+    adaptive_cap_enabled: bool | None = None,
+    adaptive_cap_min_daily: int | None = None,
+    adaptive_cap_recovery_clean_days: int | None = None,
+    adaptive_cap_recovery_step: int | None = None,
     smart_scheduler_enabled: bool | None = None,
     optimal_hours: Sequence[int] | None = None,
     force: bool = False,
@@ -362,7 +387,7 @@ def process_queue_batch(
     jitter_fn: Callable[[int, int], int] | None = None,
     local_tz: tzinfo | None = None,
 ) -> list[PublishItem]:
-    """Claim and process strictly ONE due clip per cycle with daily cap, peak-hour & quota protection."""
+    """Claim and process strictly ONE due clip per cycle with adaptive cap, peak-hour & halt safety."""
     if max_items <= 0:
         return []
 
@@ -371,6 +396,29 @@ def process_queue_batch(
     eff_max_per_day = max(
         0,
         int(max_per_day) if max_per_day is not None else int(getattr(client_settings, "PUBLISH_MAX_PER_DAY", 14)),
+    )
+    eff_adaptive = (
+        bool(adaptive_cap_enabled)
+        if adaptive_cap_enabled is not None
+        else bool(getattr(client_settings, "ADAPTIVE_CAP_ENABLED", True))
+    )
+    eff_min_daily = max(
+        1,
+        int(adaptive_cap_min_daily)
+        if adaptive_cap_min_daily is not None
+        else int(getattr(client_settings, "ADAPTIVE_CAP_MIN_DAILY", 3)),
+    )
+    eff_clean_days = max(
+        1,
+        int(adaptive_cap_recovery_clean_days)
+        if adaptive_cap_recovery_clean_days is not None
+        else int(getattr(client_settings, "ADAPTIVE_CAP_RECOVERY_CLEAN_DAYS", 2)),
+    )
+    eff_rec_step = max(
+        1,
+        int(adaptive_cap_recovery_step)
+        if adaptive_cap_recovery_step is not None
+        else int(getattr(client_settings, "ADAPTIVE_CAP_RECOVERY_STEP", 3)),
     )
     eff_smart = (
         bool(smart_scheduler_enabled)
@@ -384,14 +432,24 @@ def process_queue_batch(
         current_now = current_now.replace(tzinfo=timezone.utc)
 
     tz = _resolve_local_tz(local_tz)
-    pub_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=tz)
+    pub_state = queue.evaluate_daily_rollover(
+        now=current_now,
+        max_per_day=eff_max_per_day,
+        adaptive_cap_enabled=eff_adaptive,
+        recovery_clean_days=eff_clean_days,
+        recovery_step=eff_rec_step,
+        optimal_hours=eff_hours,
+        local_tz=tz,
+        jitter_fn=jitter_fn,
+    )
     if pub_state.publish_paused:
-        logger.info("Publish scheduler is paused; skipping queue processing.")
+        logger.info("Publish scheduler is paused (%s); skipping queue processing.", pub_state.pause_kind or "quota")
         return []
 
     today_local_str = current_now.astimezone(tz).date().isoformat()
     override_active = bool(pub_state.daily_cap_override_date == today_local_str)
     use_force_window = force or override_active
+    active_daily_cap = pub_state.effective_daily_cap if eff_adaptive else eff_max_per_day
 
     if use_force_window:
         low_sec, high_sec = _resolve_drip_bounds_seconds(
@@ -405,10 +463,20 @@ def process_queue_batch(
         )
         apply_smart_nudging = False
     else:
-        low_sec, high_sec = _resolve_drip_bounds_seconds(client, min_delay_minutes, max_delay_minutes)
+        n_low_sec, n_high_sec = _resolve_drip_bounds_seconds(client, min_delay_minutes, max_delay_minutes)
+        if eff_adaptive and eff_max_per_day > 0 and 0 < active_daily_cap < eff_max_per_day:
+            w_min, w_max = compute_adaptive_drip_bounds_minutes(
+                n_low_sec // 60,
+                n_high_sec // 60,
+                effective_daily_cap=active_daily_cap,
+                max_per_day=eff_max_per_day,
+            )
+            low_sec, high_sec = w_min * 60, w_max * 60
+        else:
+            low_sec, high_sec = n_low_sec, n_high_sec
         apply_smart_nudging = eff_smart
 
-    if not force and not eff_dry_mode and eff_max_per_day > 0 and pub_state.daily_cap_reached:
+    if not force and not eff_dry_mode and active_daily_cap > 0 and pub_state.daily_cap_reached:
         tomorrow_slot = _ensure_tomorrow_cap_schedule(
             queue,
             current_now=current_now,
@@ -421,7 +489,7 @@ def process_queue_batch(
         logger.info(
             "Daily publish cap reached (%s/%s published today); pausing live publishes until %s.",
             pub_state.published_today,
-            eff_max_per_day,
+            active_daily_cap,
             tomorrow_slot.isoformat(),
         )
         return []
@@ -435,21 +503,27 @@ def process_queue_batch(
     try:
         result = client.publish(item)
         if isinstance(result, dict):
-            quota_hit, paused_platform, quota_reason = _extract_result_quota_info(result)
+            quota_hit, paused_platform, quota_reason, halt_kind = _extract_result_quota_info(result)
             if quota_hit:
                 updated, _ = queue.mark_quota_paused(
                     item.job_id,
                     error=quota_reason or str(result.get("error_summary") or "Daily publish quota reached"),
                     platform=paused_platform,
+                    pause_kind=halt_kind or "quota",
                     platform_results=dict(result.get("platform_results") or {}),
                     external_post_id=result.get("external_post_id"),
                     dry_run=bool(result.get("dry_run", False)),
                     response_data=result,
                     now=current_now,
+                    max_per_day=eff_max_per_day,
+                    adaptive_cap_enabled=eff_adaptive,
+                    min_daily_cap=eff_min_daily,
+                    local_tz=tz,
                 )
                 quota_paused = True
                 logger.warning(
-                    "Publish quota reached on %s while processing %s (%s); publishing paused.",
+                    "Publish halt (%s) on %s while processing %s (%s); publishing paused.",
+                    halt_kind or "quota",
                     paused_platform or "unknown",
                     item.job_id,
                     quota_reason,
@@ -493,16 +567,22 @@ def process_queue_batch(
                 now=current_now,
             )
     except ZernioPublishError as exc:
-        if exc.is_quota_error:
+        halt_kind = exc.pause_kind or classify_publish_halt_error(str(exc), status_code=exc.status_code)
+        if exc.is_quota_error or halt_kind is not None:
             updated, _ = queue.mark_quota_paused(
                 item.job_id,
                 error=str(exc),
                 platform=exc.platform,
+                pause_kind=halt_kind or "quota",
                 dry_run=bool(item.dry_run),
                 now=current_now,
+                max_per_day=eff_max_per_day,
+                adaptive_cap_enabled=eff_adaptive,
+                min_daily_cap=eff_min_daily,
+                local_tz=tz,
             )
             quota_paused = True
-            logger.warning("Zernio quota error on %s; publishing paused: %s", item.job_id, exc)
+            logger.warning("Zernio halt (%s) on %s; publishing paused: %s", halt_kind or "quota", item.job_id, exc)
         else:
             updated = queue.mark_failed_or_retry(
                 item.job_id,
@@ -513,15 +593,21 @@ def process_queue_batch(
             )
     except Exception as exc:
         err_str = str(exc)
-        if is_quota_error_message(err_str):
+        halt_kind = classify_publish_halt_error(err_str, status_code=getattr(exc, "status_code", None))
+        if halt_kind is not None:
             updated, _ = queue.mark_quota_paused(
                 item.job_id,
                 error=err_str,
+                pause_kind=halt_kind,
                 dry_run=bool(item.dry_run),
                 now=current_now,
+                max_per_day=eff_max_per_day,
+                adaptive_cap_enabled=eff_adaptive,
+                min_daily_cap=eff_min_daily,
+                local_tz=tz,
             )
             quota_paused = True
-            logger.warning("Publish quota error on %s; publishing paused: %s", item.job_id, err_str)
+            logger.warning("Publish halt (%s) on %s; publishing paused: %s", halt_kind, item.job_id, err_str)
         else:
             retryable = bool(getattr(exc, "retryable", False))
             updated = queue.mark_failed_or_retry(
@@ -540,7 +626,8 @@ def process_queue_batch(
     )
     if should_schedule_next:
         after_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=tz)
-        if not use_force_window and not eff_dry_mode and eff_max_per_day > 0 and after_state.daily_cap_reached:
+        after_cap = after_state.effective_daily_cap if eff_adaptive else eff_max_per_day
+        if not use_force_window and not eff_dry_mode and after_cap > 0 and after_state.daily_cap_reached:
             tomorrow_slot = compute_tomorrow_first_optimal_slot(
                 current_now,
                 optimal_hours=eff_hours,
@@ -552,7 +639,7 @@ def process_queue_batch(
             logger.info(
                 "Daily publish cap (%s/%s) reached after %s; next publish scheduled for %s.",
                 after_state.published_today,
-                eff_max_per_day,
+                after_cap,
                 updated.clip_id,
                 tomorrow_slot.isoformat(),
             )

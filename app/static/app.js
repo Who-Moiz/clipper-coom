@@ -45,6 +45,8 @@ const el = {
   queueModeNote: document.getElementById("queue-mode-note"),
   queueDripRange: document.getElementById("queue-drip-range"),
   dailyCapBadge: document.getElementById("daily-cap-badge"),
+  adaptiveCapBadge: document.getElementById("adaptive-cap-badge"),
+  resetAdaptiveCapBtn: document.getElementById("reset-adaptive-cap-btn"),
   queueNextSchedule: document.getElementById("queue-next-schedule"),
   jobForm: document.getElementById("job-form"),
   sourceInput: document.getElementById("source-input"),
@@ -212,6 +214,12 @@ function formatScheduledTimeLabel(isoStr) {
   return `${dt.toLocaleDateString([], { month: "short", day: "numeric" })} ${timeStr}`;
 }
 
+function formatPlatformName(raw) {
+  const map = { tiktok: "TikTok", youtube: "YouTube", instagram: "Instagram", facebook: "Facebook" };
+  const cleaned = String(raw || "").split(",")[0].trim().toLowerCase();
+  return map[cleaned] || (cleaned ? `${cleaned.charAt(0).toUpperCase()}${cleaned.slice(1)}` : "Platform");
+}
+
 function updateForcePublishButton() {
   if (!el.forcePublishBtn) return;
   const paused = Boolean(state.publisherState && state.publisherState.publish_paused);
@@ -231,23 +239,40 @@ function renderPublisherState() {
     pState && Number.isFinite(pState.publish_max_per_day)
       ? Number(pState.publish_max_per_day)
       : cfgMaxPerDay;
+  const effCap =
+    pState && Number.isFinite(pState.effective_daily_cap)
+      ? Number(pState.effective_daily_cap)
+      : maxPerDay;
   const pubToday = pState && Number.isFinite(pState.published_today) ? Number(pState.published_today) : 0;
   const capReached = Boolean(pState && pState.daily_cap_reached);
   const overrideDate = pState && pState.daily_cap_override_date ? String(pState.daily_cap_override_date) : "";
   const nowDt = new Date();
   const localToday = `${nowDt.getFullYear()}-${String(nowDt.getMonth() + 1).padStart(2, "0")}-${String(nowDt.getDate()).padStart(2, "0")}`;
   const overrideActiveToday = Boolean(overrideDate && overrideDate === localToday);
-  const capDenominator = maxPerDay === 0 ? "Unlimited" : String(maxPerDay);
+  const capDenominator = effCap === 0 ? "Unlimited" : String(effCap);
+  const isThrottled = maxPerDay > 0 && effCap > 0 && effCap < maxPerDay;
 
   if (el.dailyCapBadge) {
     if (capReached) {
       el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator} (Cap Reached)`;
-    } else if (overrideActiveToday && maxPerDay > 0 && pubToday >= maxPerDay) {
+    } else if (overrideActiveToday && effCap > 0 && pubToday >= effCap) {
       el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator} (Cap Override)`;
     } else {
       el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator}`;
     }
     el.dailyCapBadge.classList.toggle("cap-reached", capReached);
+  }
+  if (el.adaptiveCapBadge && el.resetAdaptiveCapBtn) {
+    if (isThrottled) {
+      const platLabel = formatPlatformName(pState && pState.throttled_by_platform);
+      el.adaptiveCapBadge.textContent = `Adaptive Cap: ${effCap}/${maxPerDay} (${platLabel} limit — auto-recovering)`;
+      el.adaptiveCapBadge.title = (pState && pState.throttle_reason) || "Throttled automatically for platform safety";
+      el.adaptiveCapBadge.classList.remove("hidden");
+      el.resetAdaptiveCapBtn.classList.remove("hidden");
+    } else {
+      el.adaptiveCapBadge.classList.add("hidden");
+      el.resetAdaptiveCapBtn.classList.add("hidden");
+    }
   }
   updateForcePublishButton();
 
@@ -261,14 +286,21 @@ function renderPublisherState() {
 
   if (pState.publish_paused) {
     const platLabel = pState.paused_platform ? pState.paused_platform.toUpperCase() : "Zernio";
-    el.quotaBannerTitle.textContent = `Publishing Paused (Quota Reached — ${platLabel})`;
     const pausedTime = pState.paused_at ? ` at ${formatTimestamp(pState.paused_at)}` : "";
-    el.quotaBannerDetail.textContent = `${pState.pause_reason || "Daily platform publish quota reached"}${pausedTime}. Click Resume Publishing once quota resets.`;
+    const isRestricted = pState.pause_kind === "account_restricted";
+    if (isRestricted) {
+      el.quotaBannerTitle.textContent = `Account Restriction Detected — Manual Resume Required (${platLabel})`;
+      el.quotaBannerDetail.textContent = `${pState.pause_reason || "Account-level publishing restriction"}${pausedTime}. Resolve the restriction on ${formatPlatformName(platLabel)} and click Resume Publishing (will NOT auto-unpause at midnight).`;
+      el.dripStatusLabel.textContent = "Scheduler: Paused (Restricted)";
+      el.queueNextSchedule.textContent = " · Paused for account restriction (manual resume required).";
+    } else {
+      el.quotaBannerTitle.textContent = `Publishing Paused (Quota Reached — ${platLabel})`;
+      el.quotaBannerDetail.textContent = `${pState.pause_reason || "Daily platform publish quota reached"}${pausedTime}. Click Resume Publishing once quota resets (or auto-resumes tomorrow at morning peak).`;
+      el.dripStatusLabel.textContent = "Scheduler: Paused (Quota)";
+      el.queueNextSchedule.textContent = " · Publishing paused due to platform quota limit.";
+    }
     el.quotaPauseBanner.classList.remove("hidden");
-
     el.dripStatusBadge.className = "pill pill-live";
-    el.dripStatusLabel.textContent = "Scheduler: Paused (Quota)";
-    el.queueNextSchedule.textContent = " · Publishing paused due to platform quota limit.";
     return;
   }
 
@@ -1219,9 +1251,9 @@ el.processQueueBtn.addEventListener("click", async () => {
 if (el.forcePublishBtn) {
   el.forcePublishBtn.addEventListener("click", async () => {
     el.forcePublishBtn.disabled = true;
-    const origLabel = el.forcePublishBtn.textContent;
     el.forcePublishBtn.textContent = "Force Publishing...";
     setFeedback(el.queueFeedback, "Forcing next queued clip publish (1-by-1 across platforms)...");
+    let refreshedAfter = false;
     try {
       const result = await apiJson("/api/queue/force-publish-next", { method: "POST" });
       if (result && result.state) {
@@ -1229,6 +1261,7 @@ if (el.forcePublishBtn) {
         renderPublisherState();
       }
       await Promise.all([loadQueue(), loadClips(), loadPublisherState(), loadPublishedCount()]);
+      refreshedAfter = true;
       const paused = Boolean(result && result.state && result.state.publish_paused);
       const firstItem = result && result.processed && result.processed[0];
       if (paused) {
@@ -1260,8 +1293,28 @@ if (el.forcePublishBtn) {
     } catch (err) {
       setFeedback(el.queueFeedback, `Force publish failed: ${err.message}`, true);
     } finally {
-      el.forcePublishBtn.textContent = origLabel;
+      el.forcePublishBtn.textContent = "Force Publish Next";
+      if (!refreshedAfter) {
+        await Promise.all([loadQueue(), loadPublisherState()]).catch(() => {});
+      }
       updateForcePublishButton();
+    }
+  });
+}
+
+if (el.resetAdaptiveCapBtn) {
+  el.resetAdaptiveCapBtn.addEventListener("click", async () => {
+    el.resetAdaptiveCapBtn.disabled = true;
+    try {
+      state.publisherState = await apiJson("/api/queue/reset-adaptive-cap", { method: "POST" });
+      renderPublisherState();
+      await Promise.all([loadQueue(), loadPublisherState()]);
+      const capVal = state.publisherState ? state.publisherState.effective_daily_cap : 14;
+      setFeedback(el.queueFeedback, `Adaptive daily cap restored to ${capVal}/day.`);
+    } catch (err) {
+      setFeedback(el.queueFeedback, `Failed to reset adaptive cap: ${err.message}`, true);
+    } finally {
+      el.resetAdaptiveCapBtn.disabled = false;
     }
   });
 }
