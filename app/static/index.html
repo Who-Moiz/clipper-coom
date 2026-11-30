@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#090b10">
+  <meta name="theme-color" content="#09090b">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Clipper Coom">
@@ -70,6 +70,49 @@
     </section>
 
     <main id="view-dashboard" class="main-grid">
+      <section id="platform-health-section" class="panel health-strip-panel" aria-labelledby="platform-health-heading">
+        <div class="panel-header health-strip-header">
+          <div>
+            <h2 id="platform-health-heading">Platform Health &amp; Alerts</h2>
+            <p class="panel-subtitle">Channel status, OAuth token health &amp; strike/restriction alerts across all 4 destinations.</p>
+          </div>
+          <div class="panel-actions">
+            <span id="platform-health-summary" class="count-badge">Checking channels...</span>
+            <button id="refresh-platform-health-btn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+          </div>
+        </div>
+        <div id="platform-health-grid" class="health-grid">
+          <div class="health-card health-card-loading">
+            <div class="health-card-top">
+              <span class="health-platform-name">YouTube</span>
+              <span class="status-pill status-queued">Checking</span>
+            </div>
+            <div class="health-card-meta text-muted">Loading health status...</div>
+          </div>
+          <div class="health-card health-card-loading">
+            <div class="health-card-top">
+              <span class="health-platform-name">Facebook</span>
+              <span class="status-pill status-queued">Checking</span>
+            </div>
+            <div class="health-card-meta text-muted">Loading health status...</div>
+          </div>
+          <div class="health-card health-card-loading">
+            <div class="health-card-top">
+              <span class="health-platform-name">TikTok</span>
+              <span class="status-pill status-queued">Checking</span>
+            </div>
+            <div class="health-card-meta text-muted">Loading health status...</div>
+          </div>
+          <div class="health-card health-card-loading">
+            <div class="health-card-top">
+              <span class="health-platform-name">Instagram</span>
+              <span class="status-pill status-queued">Checking</span>
+            </div>
+            <div class="health-card-meta text-muted">Loading health status...</div>
+          </div>
+        </div>
+      </section>
+
       <section class="panel submit-panel" aria-labelledby="submit-heading">
         <div class="panel-header">
           <div>
@@ -183,8 +226,8 @@
         <div class="panel-header">
           <div>
             <h2 id="queue-heading">Zernio Publish Queue (Pending Only)</h2>
-            <p class="panel-subtitle">
-              Strict 1-by-1 drip outbox (<span id="queue-drip-range">90&ndash;140 min gaps</span>) with daily cap &amp; automatic quota pause.
+          <p class="panel-subtitle">
+              Priority-ordered 1-by-1 drip outbox (partial &rarr; viral score &rarr; duration; <span id="queue-drip-range">90&ndash;140 min gaps</span>) with daily cap &amp; automatic quota pause.
               <strong id="queue-mode-note">DRY_RUN mode active &mdash; simulated responses only.</strong>
               <span id="queue-next-schedule" class="schedule-note"></span>
             </p>

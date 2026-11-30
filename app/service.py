@@ -40,6 +40,7 @@ from app.publisher import (
     SECONDARY_ZERNIO_PLATFORMS,
     MultiPlatformPublisher,
     PublishQueue,
+    classify_publish_halt_error,
     clips_overlap,
     compute_optimal_posting_hours,
     compute_tomorrow_first_optimal_slot,
@@ -350,6 +351,8 @@ class PipelineService:
         self._publish_lock = threading.Lock()
         self._analytics_lock = threading.Lock()
         self._analytics_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+        self._health_lock = threading.Lock()
+        self._health_cache: tuple[float, dict[str, Any]] | None = None
         self._jobs: dict[str, PipelineJobStatus] = {}
         self._job_platforms: dict[str, list[str]] = {}
         self._job_max_clips: dict[str, int | None] = {}
@@ -361,6 +364,23 @@ class PipelineService:
         self._jobs_dir = self.settings.DATA_DIR / "jobs"
         self._jobs_dir.mkdir(parents=True, exist_ok=True)
         self._load_persisted_jobs()
+        self._backfill_queue_clip_metrics()
+
+    def _backfill_queue_clip_metrics(self) -> None:
+        """Populate viral_score and duration onto pre-existing queue rows from persisted job metadata."""
+        metrics: dict[str, tuple[float, float | None]] = {}
+        for job in self.list_jobs():
+            candidates_by_id = {c.clip_id: c for c in job.candidates}
+            renders_by_id = {r.clip_id: r for r in job.rendered_clips}
+            for clip_id, cand in candidates_by_id.items():
+                render_res = renders_by_id.get(clip_id)
+                dur_val = float(render_res.duration) if render_res is not None else float(cand.duration)
+                metrics[clip_id] = (float(cand.viral_score), dur_val)
+            for clip_id, render_res in renders_by_id.items():
+                if clip_id not in metrics:
+                    metrics[clip_id] = (0.0, float(render_res.duration))
+        if metrics:
+            self.queue.backfill_clip_metrics(metrics)
 
     def _job_file(self, job_id: str) -> Path:
         return self._jobs_dir / f"{job_id}.json"
@@ -944,6 +964,8 @@ class PipelineService:
             source_key=source_key,
             clip_start=candidate.start,
             clip_end=candidate.end,
+            viral_score=candidate.viral_score,
+            duration=render_res.duration,
             video_path=render_res.output_path,
             caption=_build_clip_caption(candidate),
             title=candidate.title.strip(),
@@ -1797,3 +1819,288 @@ class PipelineService:
             smart_scheduler_enabled=self.settings.SMART_SCHEDULER_ENABLED,
             local_tz=local_tz,
         )
+
+    @staticmethod
+    def _normalize_health_text_list(raw_values: Any) -> list[str]:
+        if not isinstance(raw_values, list):
+            if isinstance(raw_values, str) and raw_values.strip():
+                return [raw_values.strip()]
+            return []
+        items: list[str] = []
+        for entry in raw_values:
+            text = ""
+            if isinstance(entry, str):
+                text = entry.strip()
+            elif isinstance(entry, dict):
+                text = str(
+                    entry.get("message")
+                    or entry.get("description")
+                    or entry.get("issue")
+                    or entry.get("recommendation")
+                    or entry.get("action")
+                    or entry.get("title")
+                    or ""
+                ).strip()
+            if text and text not in items:
+                items.append(text)
+        return items
+
+    def get_platform_health(
+        self,
+        *,
+        refresh: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return 4-platform health cards merging Zernio /v1/accounts/health and SQLite alerts."""
+        current_now = now if now is not None else datetime.now(timezone.utc)
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+
+        remote_cached = False
+        remote_snapshot: dict[str, Any] | None = None
+        if not refresh:
+            with self._health_lock:
+                if self._health_cache is not None and (time.monotonic() - self._health_cache[0]) < 60.0:
+                    remote_snapshot = dict(self._health_cache[1])
+                    remote_cached = True
+
+        if remote_snapshot is None:
+            with MultiPlatformPublisher(settings=self.settings) as publisher:
+                pri_health = publisher.zernio_client.get_accounts_health(timeout=15.0)
+                sec_health = publisher.zernio_secondary_client.get_accounts_health(timeout=15.0)
+            remote_snapshot = {
+                "fetched_at": _utc_iso(),
+                "primary": pri_health,
+                "secondary": sec_health,
+            }
+            with self._health_lock:
+                self._health_cache = (time.monotonic(), dict(remote_snapshot))
+
+        pri_health = remote_snapshot["primary"]
+        sec_health = remote_snapshot["secondary"]
+
+        pri_by_plat: dict[str, dict[str, Any]] = {}
+        sec_by_plat: dict[str, dict[str, Any]] = {}
+        for mapping, res in ((pri_by_plat, pri_health), (sec_by_plat, sec_health)):
+            for acct in res.get("accounts") or []:
+                if isinstance(acct, dict) and acct.get("platform"):
+                    mapping.setdefault(str(acct["platform"]).strip().lower(), acct)
+
+        pub_state = self.get_publisher_state(now=current_now)
+        paused_plats = {
+            part.strip().lower()
+            for part in str(pub_state.paused_platform or "").split(",")
+            if part.strip()
+        }
+        throttled_plats = {
+            part.strip().lower()
+            for part in str(pub_state.throttled_by_platform or "").split(",")
+            if part.strip()
+        }
+        unresolved_items = self.queue.list_unresolved_error_items(limit=40)
+
+        platform_cards: dict[str, dict[str, Any]] = {}
+        for plat in DEFAULT_PUBLISH_PLATFORMS:
+            is_secondary = plat in SECONDARY_ZERNIO_PLATFORMS
+            acct_key = "secondary" if is_secondary else "primary"
+            acct_res = sec_health if is_secondary else pri_health
+            acct = (sec_by_plat if is_secondary else pri_by_plat).get(plat)
+            if acct is None:
+                acct = (pri_by_plat if is_secondary else sec_by_plat).get(plat)
+
+            issues: list[str] = []
+            recommendations: list[str] = []
+
+            def _add_issue(msg: str | None) -> None:
+                cleaned = str(msg or "").strip()
+                if cleaned and cleaned not in issues:
+                    issues.append(cleaned)
+
+            def _add_rec(msg: str | None) -> None:
+                cleaned = str(msg or "").strip()
+                if cleaned and cleaned not in recommendations:
+                    recommendations.append(cleaned)
+
+            if acct is not None:
+                raw_z_status = str(acct.get("status") or "healthy").strip().lower()
+                for item in self._normalize_health_text_list(acct.get("issues")):
+                    _add_issue(item)
+                for field_label, key_name in (
+                    ("Disconnected", "disconnectReason"),
+                    ("Provider Error", "providerError"),
+                    ("Publishing Restriction", "publishingRestriction"),
+                    ("Messaging Restriction", "messagingRestriction"),
+                ):
+                    raw_val = acct.get(key_name)
+                    if raw_val:
+                        _add_issue(f"{field_label}: {raw_val}")
+                for rec in self._normalize_health_text_list(acct.get("recommendations")):
+                    _add_rec(rec)
+
+                token_valid = acct.get("tokenValid")
+                token_expires_at = acct.get("tokenExpiresAt")
+                needs_reconnect = bool(acct.get("needsReconnect"))
+                can_post = acct.get("canPost")
+                raw_ts = acct.get("tokenStatus")
+                if isinstance(raw_ts, dict):
+                    if raw_ts.get("valid") is False:
+                        token_status = "invalid"
+                    elif raw_ts.get("status"):
+                        token_status = str(raw_ts["status"]).strip().lower()
+                    else:
+                        token_status = "valid" if token_valid is not False else "invalid"
+                elif isinstance(raw_ts, str) and raw_ts.strip():
+                    token_status = raw_ts.strip().lower()
+                elif needs_reconnect or token_valid is False:
+                    token_status = "invalid"
+                elif token_valid is True:
+                    token_status = "valid"
+                else:
+                    token_status = "unknown"
+
+                if needs_reconnect or token_valid is False:
+                    _add_rec("Reconnect this channel in Zernio to restore OAuth publishing.")
+                if can_post is False and not issues:
+                    _add_issue("Channel cannot currently post according to Zernio health check.")
+
+                username = acct.get("username") or acct.get("displayName")
+                display_name = acct.get("displayName") or acct.get("username")
+                account_id = acct.get("accountId") or acct.get("id")
+            else:
+                raw_z_status = "warning"
+                token_valid = None
+                token_expires_at = None
+                needs_reconnect = False
+                can_post = None
+                token_status = "unknown"
+                username = None
+                display_name = None
+                account_id = None
+                if acct_res.get("health_unavailable"):
+                    _add_issue(str(acct_res.get("reason") or "Zernio health check unavailable."))
+                else:
+                    _add_issue(f"No connected {plat} channel returned by Zernio.")
+                    _add_rec(f"Verify your {plat} channel connection in Zernio.")
+
+            local_paused = False
+            local_pause_kind: str | None = None
+            if pub_state.publish_paused and (plat in paused_plats or not paused_plats):
+                local_paused = True
+                local_pause_kind = pub_state.pause_kind or "quota"
+                pause_prefix = (
+                    "Publishing Paused (Account Restricted)"
+                    if local_pause_kind == "account_restricted"
+                    else "Publishing Paused (Quota)"
+                )
+                _add_issue(f"{pause_prefix}: {pub_state.pause_reason or 'Check queue banner'}")
+                _add_rec(
+                    "Resolve platform restriction before clicking Resume Publishing."
+                    if local_pause_kind == "account_restricted"
+                    else "Wait for quota reset or click Resume Publishing once cleared."
+                )
+
+            if (
+                plat in throttled_plats
+                and pub_state.publish_max_per_day > 0
+                and pub_state.effective_daily_cap < pub_state.publish_max_per_day
+            ):
+                _add_issue(
+                    f"Adaptive Daily Cap ({pub_state.effective_daily_cap}/{pub_state.publish_max_per_day}/day): "
+                    f"{pub_state.throttle_reason or 'Platform safety throttle active'}"
+                )
+
+            recent_errors: list[dict[str, Any]] = []
+            has_terminal_local_error = False
+            has_retry_local_error = False
+            seen_err_msgs: set[str] = set()
+            for q_item in unresolved_items:
+                pr = q_item.platform_results or {}
+                plat_res = pr.get(plat)
+                err_msg = ""
+                if isinstance(plat_res, dict) and plat_res.get("status") == "failed":
+                    err_msg = str(plat_res.get("error") or q_item.last_error or "").strip()
+                elif not pr and q_item.last_error:
+                    targets = [p.strip().lower() for p in (q_item.platforms or []) if p.strip()]
+                    if not targets or plat in targets:
+                        err_msg = str(q_item.last_error).strip()
+                if not err_msg:
+                    continue
+
+                halt_kind = classify_publish_halt_error(err_msg)
+                if q_item.status == "failed" or halt_kind == "account_restricted":
+                    has_terminal_local_error = True
+                else:
+                    has_retry_local_error = True
+
+                if err_msg not in seen_err_msgs and len(recent_errors) < 3:
+                    seen_err_msgs.add(err_msg)
+                    recent_errors.append(
+                        {
+                            "clip_id": q_item.clip_id,
+                            "job_id": q_item.job_id,
+                            "status": q_item.status,
+                            "error": err_msg,
+                            "updated_at": q_item.updated_at,
+                        }
+                    )
+                    _add_issue(f"Queue {q_item.status} ({q_item.clip_id}): {err_msg}")
+
+            severe_remote = (
+                raw_z_status in {"error", "disconnected", "critical", "unhealthy"}
+                or needs_reconnect
+                or token_valid is False
+                or token_status == "invalid"
+                or can_post is False
+                or int(acct_res.get("status_code") or 200) in {401, 403}
+                or (acct is not None and bool(acct.get("disconnectReason") or acct.get("publishingRestriction")))
+            )
+            severe_local = (local_pause_kind == "account_restricted") or has_terminal_local_error
+
+            if severe_remote or severe_local:
+                norm_status = "error"
+            elif (
+                raw_z_status == "warning"
+                or acct is None
+                or local_paused
+                or has_retry_local_error
+                or token_status == "expiring"
+                or bool(issues)
+            ):
+                norm_status = "warning"
+            else:
+                norm_status = "healthy"
+
+            platform_cards[plat] = {
+                "platform": plat,
+                "account": acct_key,
+                "provider": acct_res.get("provider") or ("zernio_2" if is_secondary else "zernio"),
+                "accountId": account_id,
+                "username": username,
+                "displayName": display_name,
+                "status": norm_status,
+                "tokenStatus": token_status,
+                "tokenValid": token_valid,
+                "tokenExpiresAt": token_expires_at,
+                "needsReconnect": needs_reconnect,
+                "canPost": can_post,
+                "paused": local_paused,
+                "pauseKind": local_pause_kind,
+                "issues": issues,
+                "recommendations": recommendations,
+                "recentErrors": recent_errors,
+            }
+
+        summary_counts = {
+            "total": len(DEFAULT_PUBLISH_PLATFORMS),
+            "healthy": sum(1 for c in platform_cards.values() if c["status"] == "healthy"),
+            "warning": sum(1 for c in platform_cards.values() if c["status"] == "warning"),
+            "error": sum(1 for c in platform_cards.values() if c["status"] == "error"),
+            "needsReconnect": sum(1 for c in platform_cards.values() if c["needsReconnect"]),
+        }
+
+        return {
+            "fetched_at": remote_snapshot["fetched_at"],
+            "cached": remote_cached,
+            "summary": summary_counts,
+            "platforms": platform_cards,
+        }

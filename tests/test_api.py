@@ -98,6 +98,9 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         shorts_section = html_text[shorts_start:published_start]
 
         # Dashboard retains core workflow panels while Generated 9:16 Shorts lives exclusively on /shorts
+        assert "platform-health-section" in dashboard_section
+        assert "platform-health-grid" in dashboard_section
+        assert "refresh-platform-health-btn" in dashboard_section
         assert "New Clipping Pipeline" in dashboard_section
         assert "source-queue-section" in dashboard_section
         assert "active-job-logs" in dashboard_section
@@ -140,16 +143,29 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         assert ".clip-card" in css_resp.text
         assert ".source-queue-row.is-selected" in css_resp.text
         assert ".source-job-pill" in css_resp.text
+        assert "#09090b" in css_resp.text
+        assert ".health-grid" in css_resp.text
+        assert ".queue-priority-row" in css_resp.text
+        assert "prefers-reduced-motion" in css_resp.text
+        for neon_hex in ("#22d3ee", "#67e8f9", "#7c3aed", "#6ee7b7", "#17122b"):
+            assert neon_hex not in css_resp.text
+            assert neon_hex not in index_resp.text
 
         js_resp = client.get("/static/app.js")
         assert js_resp.status_code == 200
         assert "/api/jobs" in js_resp.text
         assert "/api/clips/count" in js_resp.text
+        assert "/api/platform-health" in js_resp.text
         assert "/api/analytics/best-times" in js_resp.text
         assert "/api/source-queue/clear-finished" in js_resp.text
         assert "selectJobById" in js_resp.text
         assert "loadShortsCount" in js_resp.text
+        assert "loadPlatformHealth" in js_resp.text
+        assert "queue-priority-row" in js_resp.text
+        assert "score-pill" in js_resp.text
         assert 'state.route === "shorts" ? loadClips() : loadShortsCount()' in js_resp.text
+        for neon_hex in ("#22d3ee", "#67e8f9", "#7c3aed", "#6ee7b7", "#17122b"):
+            assert neon_hex not in js_resp.text
         assert "clear-finished-sources-btn" in index_resp.text
         assert "force-publish-btn" in index_resp.text
         assert "adaptive-cap-badge" in index_resp.text
@@ -2473,3 +2489,206 @@ def test_shorts_tab_pending_filter_statuses_and_count_endpoint(tmp_path: Path) -
         all_count_resp = client.get("/api/clips/count?include_published=true")
         assert all_count_resp.status_code == 200
         assert all_count_resp.json() == {"count": 6}
+
+
+def test_queue_priority_order_and_platform_health_endpoint(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+
+    from app.publisher import MultiPlatformPublisher, ZernioClient
+
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "DRY_RUN": False,
+            "ZERNIO_API_KEY": "z_pri_health",
+            "ZERNIO_API_KEY_2": "z_sec_health",
+        }
+    )
+    app = create_app(settings)
+    svc = app.state.service
+
+    out_dir = settings.OUTPUT_DIR / "priority_api"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for idx, name in enumerate(("c82.mp4", "c95_long.mp4", "c95_short.mp4", "c60_part.mp4")):
+        (out_dir / name).write_bytes(b"mp4")
+
+    svc.queue.enqueue(
+        clip_id="clip-82",
+        video_path=str(out_dir / "c82.mp4"),
+        caption="82 clip",
+        viral_score=82.0,
+        duration=45.0,
+        dry_run=False,
+    )
+    svc.queue.enqueue(
+        clip_id="clip-95-long",
+        video_path=str(out_dir / "c95_long.mp4"),
+        caption="95 long",
+        viral_score=95.0,
+        duration=50.0,
+        dry_run=False,
+    )
+    svc.queue.enqueue(
+        clip_id="clip-95-short",
+        video_path=str(out_dir / "c95_short.mp4"),
+        caption="95 short",
+        viral_score=95.0,
+        duration=30.0,
+        dry_run=False,
+    )
+    part_item = svc.queue.enqueue(
+        clip_id="clip-60-partial",
+        video_path=str(out_dir / "c60_part.mp4"),
+        caption="60 partial",
+        viral_score=60.0,
+        duration=60.0,
+        dry_run=False,
+    )
+    svc.queue.mark_partial(
+        part_item.job_id,
+        external_post_id="z_part",
+        error="youtube: uploadLimitExceeded",
+        retryable=True,
+        platform_results={
+            "tiktok": {"status": "published"},
+            "youtube": {"status": "failed", "error": "uploadLimitExceeded: Daily quota limit reached"},
+        },
+    )
+    svc.queue.pause_publishing(platform="youtube", reason="Daily quota limit reached", pause_kind="quota")
+
+    health_calls = {"pri": 0, "sec": 0}
+
+    def _pri_health(request: httpx.Request) -> httpx.Response:
+        health_calls["pri"] += 1
+        return httpx.Response(
+            200,
+            json={
+                "summary": {"total": 2, "healthy": 1, "warning": 1, "error": 0},
+                "accounts": [
+                    {
+                        "accountId": "ig_1",
+                        "platform": "instagram",
+                        "username": "clipper.ig",
+                        "status": "healthy",
+                        "tokenValid": True,
+                        "needsReconnect": False,
+                        "canPost": True,
+                        "issues": [],
+                    },
+                    {
+                        "accountId": "tt_1",
+                        "platform": "tiktok",
+                        "username": "clipper.tt",
+                        "status": "warning",
+                        "tokenValid": True,
+                        "needsReconnect": False,
+                        "canPost": True,
+                        "issues": ["Posting cooldown active"],
+                        "recommendations": ["Space uploads further apart"],
+                    },
+                ],
+            },
+        )
+
+    def _sec_health(request: httpx.Request) -> httpx.Response:
+        health_calls["sec"] += 1
+        return httpx.Response(
+            200,
+            json={
+                "summary": {"total": 2, "healthy": 1, "warning": 0, "error": 1},
+                "accounts": [
+                    {
+                        "accountId": "yt_1",
+                        "platform": "youtube",
+                        "username": "clipper.yt",
+                        "status": "healthy",
+                        "tokenValid": True,
+                        "needsReconnect": False,
+                        "canPost": True,
+                        "issues": [],
+                    },
+                    {
+                        "accountId": "fb_1",
+                        "platform": "facebook",
+                        "username": "Clipper FB",
+                        "status": "error",
+                        "tokenValid": False,
+                        "needsReconnect": True,
+                        "canPost": False,
+                        "disconnectReason": "Page token revoked",
+                        "issues": ["Reconnect Facebook page in Zernio"],
+                    },
+                ],
+            },
+        )
+
+    def _make_pub(*a, **kw):
+        return MultiPlatformPublisher(
+            settings=settings,
+            zernio_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_pri_health)),
+                api_key=settings.ZERNIO_API_KEY,
+                provider_label="zernio",
+            ),
+            zernio_secondary_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_sec_health)),
+                api_key=settings.ZERNIO_API_KEY_2,
+                provider_label="zernio_2",
+            ),
+        )
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+
+    with TestClient(app) as client:
+        q_items = client.get("/api/queue?active_only=true").json()
+        assert [q["clip_id"] for q in q_items] == [
+            "clip-60-partial",
+            "clip-95-short",
+            "clip-95-long",
+            "clip-82",
+        ]
+        assert [q["viral_score"] for q in q_items] == [60.0, 95.0, 95.0, 82.0]
+        assert [q["duration"] for q in q_items] == [60.0, 30.0, 50.0, 45.0]
+
+        h1 = client.get("/api/platform-health")
+        assert h1.status_code == 200
+        d1 = h1.json()
+        assert d1["cached"] is False
+        assert health_calls == {"pri": 1, "sec": 1}
+
+        plats = d1["platforms"]
+        assert set(plats.keys()) == {"youtube", "facebook", "tiktok", "instagram"}
+        assert plats["instagram"]["status"] == "healthy"
+        assert plats["instagram"]["tokenStatus"] == "valid"
+        assert plats["instagram"]["issues"] == []
+
+        assert plats["tiktok"]["status"] == "warning"
+        assert "Posting cooldown active" in plats["tiktok"]["issues"]
+        assert "Space uploads further apart" in plats["tiktok"]["recommendations"]
+
+        assert plats["facebook"]["status"] == "error"
+        assert plats["facebook"]["tokenStatus"] == "invalid"
+        assert plats["facebook"]["needsReconnect"] is True
+        assert any("Page token revoked" in msg for msg in plats["facebook"]["issues"])
+
+        # YouTube was healthy remotely, but local quota pause + queue error elevate it to warning with details.
+        assert plats["youtube"]["status"] == "warning"
+        assert plats["youtube"]["paused"] is True
+        assert any("Daily quota limit reached" in msg for msg in plats["youtube"]["issues"])
+        assert len(plats["youtube"]["recentErrors"]) == 1
+
+        # Second call within 60s reuses remote health cache while merging live SQLite state.
+        h2 = client.get("/api/platform-health").json()
+        assert h2["cached"] is True
+        assert health_calls == {"pri": 1, "sec": 1}
+
+        # Resuming publishing clears YouTube pause immediately without invalidating remote cache.
+        client.post("/api/queue/resume")
+        h3 = client.get("/api/platform-health").json()
+        assert h3["platforms"]["youtube"]["paused"] is False
+
+        # Explicit refresh=true forces fresh remote /accounts/health fetch.
+        h4 = client.get("/api/platform-health?refresh=true").json()
+        assert h4["cached"] is False
+        assert health_calls == {"pri": 2, "sec": 2}

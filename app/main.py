@@ -260,6 +260,13 @@ def create_app(
     ) -> dict[str, Any]:
         return _get_service(request).get_best_posting_times(days=days, refresh=refresh)
 
+    @application.get("/api/platform-health")
+    def get_platform_health(
+        request: Request,
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        return _get_service(request).get_platform_health(refresh=refresh)
+
     @application.get("/api/queue/state", response_model=PublisherState)
     def get_queue_state(request: Request) -> PublisherState:
         return _get_service(request).get_publisher_state()

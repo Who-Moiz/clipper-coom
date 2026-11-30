@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from app.config import Settings
-from app.models import PipelineJobStatus, RenderResult
+from app.models import ClipCandidate, PipelineJobStatus, RenderResult
 from app.publisher import (
     DEFAULT_OPTIMAL_HOURS,
     DEFAULT_PUBLISH_PLATFORMS,
@@ -2789,3 +2789,194 @@ def test_adaptive_cap_207_throttles_widens_drip_auto_unpauses_and_recovers(
     assert st_d8.effective_daily_cap == 14
     assert st_d8.throttled_by_platform is None
     assert st_d8.throttle_reason is None
+
+
+def test_viral_score_priority_order_partial_duration_and_backfill(tmp_path: Path) -> None:
+    db_path = tmp_path / "priority.db"
+    queue = PublishQueue(db_path)
+    t0 = datetime(2026, 4, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    low_old = queue.enqueue(
+        clip_id="clip-low-old",
+        video_path=str(_create_dummy_video(tmp_path / "low.mp4")),
+        caption="Low score old",
+        viral_score=65.0,
+        duration=25.0,
+    )
+    tie_long = queue.enqueue(
+        clip_id="clip-tie-long",
+        video_path=str(_create_dummy_video(tmp_path / "tielong.mp4")),
+        caption="90 long",
+        viral_score=90.0,
+        duration=55.0,
+    )
+    tie_short_old = queue.enqueue(
+        clip_id="clip-tie-short-old",
+        video_path=str(_create_dummy_video(tmp_path / "tieshort1.mp4")),
+        caption="90 short old",
+        viral_score=90.0,
+        duration=32.0,
+    )
+    tie_short_new = queue.enqueue(
+        clip_id="clip-tie-short-new",
+        video_path=str(_create_dummy_video(tmp_path / "tieshort2.mp4")),
+        caption="90 short new",
+        viral_score=90.0,
+        duration=32.0,
+    )
+    partial_low = queue.enqueue(
+        clip_id="clip-partial-low",
+        video_path=str(_create_dummy_video(tmp_path / "part.mp4")),
+        caption="Partial low",
+        viral_score=50.0,
+        duration=70.0,
+    )
+    queue.mark_partial(
+        partial_low.job_id,
+        external_post_id="zernio:part",
+        error="rate limit",
+        retryable=True,
+        base_backoff_seconds=10,
+        platform_results={"tiktok": {"status": "published"}, "youtube": {"status": "failed"}},
+        now=t0,
+    )
+
+    ordered_ids = [item.clip_id for item in queue.list_active_items(limit=20)]
+    assert ordered_ids == [
+        "clip-partial-low",
+        "clip-tie-short-old",
+        "clip-tie-short-new",
+        "clip-tie-long",
+        "clip-low-old",
+    ]
+
+    # In-backoff partial head item holds head-of-line so lower-priority clips never overtake it.
+    assert queue.claim_next_due(now=t0 + timedelta(seconds=1)) is None
+
+    # Once backoff expires at t0+10s, partial clip claims FIRST ahead of 90-score pending clips.
+    first_claim = queue.claim_next_due(now=t0 + timedelta(seconds=10))
+    assert first_claim is not None and first_claim.clip_id == "clip-partial-low"
+
+    # Remaining claims execute strictly in viral_score DESC, duration ASC, created_at ASC order.
+    rest: list[str] = []
+    while (claimed := queue.claim_next_due(now=t0 + timedelta(seconds=11))) is not None:
+        rest.append(claimed.clip_id)
+    assert rest == ["clip-tie-short-old", "clip-tie-short-new", "clip-tie-long", "clip-low-old"]
+    assert tie_long.viral_score == 90.0
+    assert tie_short_old.duration == 32.0
+    assert tie_short_new.duration == 32.0
+    assert low_old.viral_score == 65.0
+
+    # Verify PipelineService backfills viral_score & duration onto legacy SQLite rows on startup.
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=True,
+        DATA_DIR=tmp_path / "svc_data",
+        OUTPUT_DIR=tmp_path / "svc_out",
+        TEMP_DIR=tmp_path / "svc_tmp",
+        SQLITE_DB_PATH=tmp_path / "svc_data" / "opus.db",
+    )
+    svc0 = PipelineService(settings)
+    legacy_mp4 = _create_dummy_video(settings.OUTPUT_DIR / "legacy.mp4")
+    svc0._save_job(
+        PipelineJobStatus(
+            job_id="job_legacy",
+            source="vod.mp4",
+            stage="queue",
+            status="completed",
+            candidates=[
+                ClipCandidate(
+                    clip_id="legacy_clip_01",
+                    title="Legacy High Viral",
+                    hook="Hook",
+                    start=0.0,
+                    end=28.0,
+                    duration=28.0,
+                    viral_score=96.5,
+                    reason="Peak",
+                )
+            ],
+            rendered_clips=[
+                RenderResult(
+                    clip_id="legacy_clip_01",
+                    output_path=str(legacy_mp4),
+                    width=1080,
+                    height=1920,
+                    duration=28.0,
+                    encoder_used="libx264",
+                    framing_mode="split_screen",
+                )
+            ],
+        )
+    )
+    legacy_item = svc0.queue.enqueue(
+        clip_id="legacy_clip_01",
+        pipeline_job_id="job_legacy",
+        video_path=str(legacy_mp4),
+        caption="Legacy",
+        viral_score=0.0,
+        duration=None,
+    )
+    svc0.queue.enqueue(
+        clip_id="newer_70",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "n70.mp4")),
+        caption="Newer 70",
+        viral_score=70.0,
+        duration=40.0,
+    )
+
+    svc_reloaded = PipelineService(settings)
+    reloaded_legacy = svc_reloaded.queue.get(legacy_item.job_id)
+    assert reloaded_legacy is not None
+    assert reloaded_legacy.viral_score == 96.5
+    assert reloaded_legacy.duration == 28.0
+    assert [x.clip_id for x in svc_reloaded.queue.list_active_items()] == ["legacy_clip_01", "newer_70"]
+
+
+def test_zernio_client_get_accounts_health_handles_success_and_errors(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        ZERNIO_API_KEY="z_health",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "out",
+        TEMP_DIR=tmp_path / "tmp",
+    )
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/accounts/health")
+        return httpx.Response(
+            200,
+            json={
+                "summary": {"total": 2, "healthy": 1, "warning": 1, "error": 0},
+                "accounts": [
+                    {"platform": "instagram", "status": "healthy", "tokenValid": True},
+                    {"platform": "tiktok", "status": "warning", "issues": ["Slow sync"]},
+                ],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(_ok_handler)) as ok_http:
+        ok_res = ZernioClient(settings=settings, client=ok_http, provider_label="zernio").get_accounts_health()
+    assert ok_res["health_unavailable"] is False
+    assert len(ok_res["accounts"]) == 2
+    assert ok_res["summary"]["healthy"] == 1
+
+    # Missing key returns graceful unavailable payload
+    no_key_res = ZernioClient(settings=settings.model_copy(update={"ZERNIO_API_KEY": ""})).get_accounts_health()
+    assert no_key_res["health_unavailable"] is True
+
+    # HTTP 401 / Network error return graceful unavailable payloads without raising
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(401, text="bad key"))) as err_http:
+        auth_res = ZernioClient(settings=settings, client=err_http).get_accounts_health()
+    assert auth_res["health_unavailable"] is True
+    assert auth_res["status_code"] == 401
+
+    def _net_err(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(_net_err)) as net_http:
+        net_res = ZernioClient(settings=settings, client=net_http).get_accounts_health()
+    assert net_res["health_unavailable"] is True
+    assert "network error" in net_res["reason"].lower()

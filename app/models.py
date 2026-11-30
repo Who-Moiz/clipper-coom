@@ -95,6 +95,8 @@ class PublishItem(BaseModel):
     source_key: str | None = None
     clip_start: float | None = None
     clip_end: float | None = None
+    viral_score: float = 0.0
+    duration: float | None = None
     video_path: str
     title: str = ""
     description: str = ""

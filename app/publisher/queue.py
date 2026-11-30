@@ -14,6 +14,15 @@ from uuid import uuid4
 from app.models import PublisherState, PublishItem, SourceQueueItem
 from app.publisher.optimizer import DEFAULT_OPTIMAL_HOURS, compute_today_morning_peak_slot
 
+_PRIORITY_ORDER_SQL = (
+    "CASE WHEN status = 'partial' THEN 0 ELSE 1 END ASC, "
+    "COALESCE(viral_score, 0.0) DESC, "
+    "CASE WHEN duration IS NULL THEN 1 ELSE 0 END ASC, "
+    "duration ASC, "
+    "created_at ASC, "
+    "rowid ASC"
+)
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -74,6 +83,8 @@ def _row_to_item(row: sqlite3.Row) -> PublishItem:
     next_attempt_at = raw_next_attempt if raw_next_attempt is not None else next_retry_at
     raw_clip_start = row["clip_start"] if "clip_start" in keys else None
     raw_clip_end = row["clip_end"] if "clip_end" in keys else None
+    raw_viral_score = row["viral_score"] if "viral_score" in keys else None
+    raw_duration = row["duration"] if "duration" in keys else None
     return PublishItem(
         job_id=row["job_id"],
         clip_id=row["clip_id"],
@@ -81,6 +92,8 @@ def _row_to_item(row: sqlite3.Row) -> PublishItem:
         source_key=row["source_key"] if "source_key" in keys else None,
         clip_start=float(raw_clip_start) if raw_clip_start is not None else None,
         clip_end=float(raw_clip_end) if raw_clip_end is not None else None,
+        viral_score=float(raw_viral_score) if raw_viral_score is not None else 0.0,
+        duration=float(raw_duration) if raw_duration is not None else None,
         video_path=row["video_path"],
         title=row["title"] if "title" in keys and row["title"] is not None else "",
         description=row["description"] if "description" in keys and row["description"] is not None else "",
@@ -177,6 +190,8 @@ class PublishQueue:
                     source_key TEXT,
                     clip_start REAL,
                     clip_end REAL,
+                    viral_score REAL NOT NULL DEFAULT 0.0,
+                    duration REAL,
                     video_path TEXT NOT NULL,
                     title TEXT NOT NULL DEFAULT '',
                     description TEXT NOT NULL DEFAULT '',
@@ -213,6 +228,8 @@ class PublishQueue:
                 ("source_key", "TEXT"),
                 ("clip_start", "REAL"),
                 ("clip_end", "REAL"),
+                ("viral_score", "REAL NOT NULL DEFAULT 0.0"),
+                ("duration", "REAL"),
                 ("next_attempt_at", "TEXT"),
                 ("published_at", "TEXT"),
             ):
@@ -234,6 +251,10 @@ class PublishQueue:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_publish_queue_status_pub_at "
                 "ON publish_queue(status, dry_run, published_at);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_publish_queue_priority "
+                "ON publish_queue(status, viral_score DESC, duration ASC, created_at ASC);"
             )
 
             now_iso = _format_dt(_utc_now())
@@ -340,10 +361,18 @@ class PublishQueue:
         source_key: str | None = None,
         clip_start: float | None = None,
         clip_end: float | None = None,
+        viral_score: float = 0.0,
+        duration: float | None = None,
     ) -> PublishItem:
         """Persist a new publish item or return an existing item when deduplicating by clip_id."""
         if max_attempts < 1:
             raise ValueError("max_attempts must be >= 1")
+
+        eff_duration = float(duration) if duration is not None else None
+        if eff_duration is None and clip_start is not None and clip_end is not None:
+            span = float(clip_end) - float(clip_start)
+            if span > 0:
+                eff_duration = span
 
         effective_caption = caption or (
             f"{title} — {description}" if title and description else (title or description)
@@ -379,12 +408,12 @@ class PublishQueue:
                     """
                     INSERT INTO publish_queue (
                         job_id, clip_id, pipeline_job_id, source_key, clip_start, clip_end,
-                        video_path, title, description, caption, creator, game,
+                        viral_score, duration, video_path, title, description, caption, creator, game,
                         tags_json, platforms_json, status, attempts, max_attempts,
                         last_error, external_post_id, dry_run, platform_results_json, response_json,
                         next_retry_at, next_attempt_at, published_at, created_at, updated_at
                     ) VALUES (
-                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                         'pending', 0, ?, NULL, NULL, ?, ?, NULL, ?, ?, NULL, ?, ?
                     )
                     """,
@@ -395,6 +424,8 @@ class PublishQueue:
                         source_key,
                         float(clip_start) if clip_start is not None else None,
                         float(clip_end) if clip_end is not None else None,
+                        float(viral_score or 0.0),
+                        eff_duration,
                         str(video_path),
                         title,
                         description,
@@ -450,20 +481,76 @@ class PublishQueue:
             return [_row_to_item(row) for row in rows]
 
     def list_active_items(self, limit: int = 200) -> list[PublishItem]:
-        """List active/pending/scheduled/partial/failed publish items in FIFO order."""
+        """List active/pending/scheduled/partial/failed publish items in priority publish order."""
+        if limit <= 0:
+            return []
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM publish_queue
+                WHERE status NOT IN ('published', 'dry_run')
+                ORDER BY {_PRIORITY_ORDER_SQL}
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [_row_to_item(row) for row in rows]
+
+    def list_unresolved_error_items(self, limit: int = 50) -> list[PublishItem]:
+        """List newest failed, retry, or partial queue items for local platform alert inspection."""
         if limit <= 0:
             return []
         with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM publish_queue
-                WHERE status NOT IN ('published', 'dry_run')
-                ORDER BY created_at ASC, rowid ASC
+                WHERE status IN ('failed', 'retry', 'partial')
+                  AND (last_error IS NOT NULL OR platform_results_json != '{}')
+                ORDER BY updated_at DESC, rowid DESC
                 LIMIT ?
                 """,
                 (int(limit),),
             ).fetchall()
             return [_row_to_item(row) for row in rows]
+
+    def backfill_clip_metrics(self, metrics_by_clip: dict[str, tuple[float, float | None]]) -> int:
+        """Backfill missing viral_score or duration onto existing publish_queue rows by clip_id."""
+        if not metrics_by_clip:
+            return 0
+        updated_count = 0
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT job_id, clip_id, viral_score, duration
+                    FROM publish_queue
+                    WHERE COALESCE(viral_score, 0.0) = 0.0 OR duration IS NULL
+                    """
+                ).fetchall()
+                for row in rows:
+                    entry = metrics_by_clip.get(str(row["clip_id"]))
+                    if entry is None:
+                        continue
+                    score_val, dur_val = entry
+                    cur_score = float(row["viral_score"] or 0.0)
+                    next_score = float(score_val) if cur_score == 0.0 and score_val else cur_score
+                    next_dur = row["duration"] if row["duration"] is not None else dur_val
+                    if next_score != cur_score or (row["duration"] is None and next_dur is not None):
+                        conn.execute(
+                            """
+                            UPDATE publish_queue
+                            SET viral_score = ?, duration = COALESCE(duration, ?)
+                            WHERE job_id = ?
+                            """,
+                            (next_score, next_dur, row["job_id"]),
+                        )
+                        updated_count += 1
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return updated_count
 
     def list_clip_statuses(self) -> dict[str, tuple[str, bool]]:
         """Return newest-first (status, dry_run) keyed by clip_id across all queue rows."""
@@ -689,12 +776,12 @@ class PublishQueue:
     ) -> PublisherState:
         state_row = conn.execute("SELECT * FROM publisher_state WHERE id = 1").fetchone()
         next_row = conn.execute(
-            """
+            f"""
             SELECT clip_id, COALESCE(next_attempt_at, next_retry_at) AS sched
             FROM publish_queue
             WHERE status IN ('pending', 'retry', 'partial')
               AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL
-            ORDER BY created_at ASC, rowid ASC
+            ORDER BY {_PRIORITY_ORDER_SQL}
             LIMIT 1
             """
         ).fetchone()
@@ -1094,11 +1181,11 @@ class PublishQueue:
                         ),
                     )
                     next_row = conn.execute(
-                        """
+                        f"""
                         SELECT job_id, status FROM publish_queue
                         WHERE status IN ('pending', 'retry')
                            OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
-                        ORDER BY created_at ASC, rowid ASC
+                        ORDER BY {_PRIORITY_ORDER_SQL}
                         LIMIT 1
                         """
                     ).fetchone()
@@ -1249,19 +1336,19 @@ class PublishQueue:
 
                 if ignore_schedule:
                     rows = conn.execute(
-                        """
+                        f"""
                         SELECT * FROM publish_queue
                         WHERE status IN ('pending', 'retry', 'partial')
-                        ORDER BY created_at ASC, rowid ASC
+                        ORDER BY {_PRIORITY_ORDER_SQL}
                         """
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        """
+                        f"""
                         SELECT * FROM publish_queue
                         WHERE status IN ('pending', 'retry')
                            OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
-                        ORDER BY created_at ASC, rowid ASC
+                        ORDER BY {_PRIORITY_ORDER_SQL}
                         """
                     ).fetchall()
                 for row in rows:
@@ -1323,20 +1410,20 @@ class PublishQueue:
             try:
                 if include_retries:
                     next_row = conn.execute(
-                        """
+                        f"""
                         SELECT * FROM publish_queue
                         WHERE status IN ('pending', 'retry')
                            OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
-                        ORDER BY created_at ASC, rowid ASC
+                        ORDER BY {_PRIORITY_ORDER_SQL}
                         LIMIT 1
                         """
                     ).fetchone()
                 else:
                     next_row = conn.execute(
-                        """
+                        f"""
                         SELECT * FROM publish_queue
                         WHERE status = 'pending'
-                        ORDER BY created_at ASC, rowid ASC
+                        ORDER BY {_PRIORITY_ORDER_SQL}
                         LIMIT 1
                         """
                     ).fetchone()

@@ -1064,3 +1064,101 @@ class ZernioClient:
                 "toDate": to_date,
             },
         )
+
+    def get_accounts_health(self, *, timeout: float = 15.0) -> dict[str, Any]:
+        """Fetch channel connection, token, and restriction health from GET /v1/accounts/health."""
+        if not self.api_key:
+            return {
+                "health_unavailable": True,
+                "provider": self.provider_label,
+                "status_code": None,
+                "reason": f"Zernio API key ({self.provider_label}) is not configured.",
+                "summary": {},
+                "accounts": [],
+            }
+
+        endpoint = _build_endpoint(self.settings.ZERNIO_API_URL, "/accounts/health")
+        http = self._get_http_client()
+        req_timeout = max(1.0, float(timeout))
+        if isinstance(self.timeout, (int, float)):
+            req_timeout = min(float(self.timeout), req_timeout)
+
+        try:
+            resp = http.get(
+                endpoint,
+                headers=self._headers(),
+                timeout=req_timeout,
+            )
+        except httpx.RequestError as exc:
+            logger.warning("Zernio /accounts/health network error (%s): %s", self.provider_label, exc)
+            return {
+                "health_unavailable": True,
+                "provider": self.provider_label,
+                "status_code": None,
+                "reason": f"Zernio health network error: {exc}",
+                "summary": {},
+                "accounts": [],
+            }
+
+        if resp.status_code >= 400:
+            detail = resp.text.strip()[:300]
+            logger.warning(
+                "Zernio /accounts/health failed (%s -> %s): %s",
+                self.provider_label,
+                resp.status_code,
+                detail,
+            )
+            return {
+                "health_unavailable": True,
+                "provider": self.provider_label,
+                "status_code": resp.status_code,
+                "reason": f"Zernio health error (HTTP {resp.status_code}): {detail or 'request failed'}",
+                "summary": {},
+                "accounts": [],
+            }
+
+        try:
+            payload = resp.json() if resp.content else {}
+        except ValueError:
+            return {
+                "health_unavailable": True,
+                "provider": self.provider_label,
+                "status_code": resp.status_code,
+                "reason": "Zernio /accounts/health returned invalid JSON.",
+                "summary": {},
+                "accounts": [],
+            }
+
+        if isinstance(payload, list):
+            return {
+                "health_unavailable": False,
+                "provider": self.provider_label,
+                "status_code": resp.status_code,
+                "summary": {},
+                "accounts": [entry for entry in payload if isinstance(entry, dict)],
+            }
+        if isinstance(payload, dict):
+            data_node = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            raw_accounts = data_node.get("accounts") if isinstance(data_node, dict) else None
+            if raw_accounts is None and isinstance(payload.get("accounts"), list):
+                raw_accounts = payload["accounts"]
+            accounts = [entry for entry in (raw_accounts or []) if isinstance(entry, dict)]
+            summary: dict[str, Any] = {}
+            if isinstance(data_node, dict) and isinstance(data_node.get("summary"), dict):
+                summary = data_node["summary"]
+            elif isinstance(payload.get("summary"), dict):
+                summary = payload["summary"]
+            return {
+                "health_unavailable": False,
+                "provider": self.provider_label,
+                "status_code": resp.status_code,
+                "summary": summary,
+                "accounts": accounts,
+            }
+        return {
+            "health_unavailable": False,
+            "provider": self.provider_label,
+            "status_code": resp.status_code,
+            "summary": {},
+            "accounts": [],
+        }

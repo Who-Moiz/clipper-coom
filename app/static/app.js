@@ -14,6 +14,7 @@ const state = {
   sourceQueue: [],
   queueItems: [],
   publisherState: null,
+  platformHealthData: null,
   analyticsData: null,
   bestTimesData: null,
   activeJobId: null,
@@ -45,6 +46,9 @@ const el = {
   encoderLabel: document.getElementById("encoder-label"),
   healthBadge: document.getElementById("health-badge"),
   healthLabel: document.getElementById("health-label"),
+  platformHealthSummary: document.getElementById("platform-health-summary"),
+  platformHealthGrid: document.getElementById("platform-health-grid"),
+  refreshPlatformHealthBtn: document.getElementById("refresh-platform-health-btn"),
   quotaPauseBanner: document.getElementById("quota-pause-banner"),
   quotaBannerTitle: document.getElementById("quota-banner-title"),
   quotaBannerDetail: document.getElementById("quota-banner-detail"),
@@ -694,6 +698,109 @@ function renderPlatformChips(platformResults) {
     .join("")}</div>`;
 }
 
+function renderPlatformHealth(data) {
+  if (!el.platformHealthGrid) return;
+  state.platformHealthData = data;
+  const platOrder = ["youtube", "facebook", "tiktok", "instagram"];
+  const platforms = (data && data.platforms) || {};
+  const summary = (data && data.summary) || {};
+
+  if (el.platformHealthSummary) {
+    const healthyCount = Number(summary.healthy ?? 0);
+    const totalCount = Number(summary.total ?? platOrder.length);
+    const errCount = Number(summary.error ?? 0);
+    const warnCount = Number(summary.warning ?? 0);
+    if (errCount > 0) {
+      el.platformHealthSummary.textContent = `${errCount} Error · ${healthyCount}/${totalCount} Healthy`;
+    } else if (warnCount > 0) {
+      el.platformHealthSummary.textContent = `${warnCount} Alert · ${healthyCount}/${totalCount} Healthy`;
+    } else {
+      el.platformHealthSummary.textContent = `${healthyCount}/${totalCount} Healthy${data && data.cached ? " · Cached" : ""}`;
+    }
+    el.platformHealthSummary.classList.toggle("cap-reached", errCount > 0 || warnCount > 0);
+  }
+
+  el.platformHealthGrid.innerHTML = platOrder
+    .map((plat) => {
+      const card = platforms[plat] || { platform: plat, status: "warning", issues: [], recommendations: [] };
+      const status = String(card.status || "warning").toLowerCase();
+      const statusClass =
+        status === "error"
+          ? "health-card-error"
+          : status === "healthy"
+            ? "health-card-healthy"
+            : "health-card-warning";
+      const badgeClass =
+        status === "error"
+          ? "status-failed"
+          : status === "healthy"
+            ? "status-published"
+            : "status-partial";
+      const statusLabel = status === "error" ? "Error" : status === "healthy" ? "Healthy" : "Warning";
+      const acctTag = card.account === "secondary" ? "Zernio #2" : "Zernio #1";
+      const handle = card.username ? `@${String(card.username).replace(/^@/, "")}` : acctTag;
+      const rawToken = String(card.tokenStatus || "unknown").toLowerCase();
+      const tokenLabel =
+        rawToken === "valid"
+          ? "Token OK"
+          : rawToken === "invalid"
+            ? "Token Invalid"
+            : rawToken === "expiring"
+              ? "Token Expiring"
+              : "Token Unknown";
+      const tokenClass =
+        rawToken === "valid" ? "is-valid" : rawToken === "invalid" ? "is-invalid" : "";
+
+      const issues = Array.isArray(card.issues) ? card.issues : [];
+      const recs = Array.isArray(card.recommendations) ? card.recommendations : [];
+      const alertsHtml = issues.length
+        ? `<ul class="health-alerts-list">${issues
+            .slice(0, 3)
+            .map((msg) => `<li class="health-alert-item">${escapeHtml(msg)}</li>`)
+            .join("")}</ul>`
+        : '<div class="health-rec-note">All posting &amp; analytics checks healthy.</div>';
+      const recHtml = recs.length
+        ? `<div class="health-rec-note">Action: ${escapeHtml(recs[0])}</div>`
+        : "";
+
+      return `
+        <article class="health-card ${statusClass}" data-platform="${escapeHtml(plat)}">
+          <div class="health-card-top">
+            <span class="health-platform-name">${escapeHtml(formatPlatformName(plat))}</span>
+            <span class="status-pill ${badgeClass}">${escapeHtml(statusLabel)}</span>
+          </div>
+          <div class="health-card-meta">
+            <span>${escapeHtml(handle)} &middot; ${escapeHtml(acctTag)}</span>
+            <span class="health-token-tag ${tokenClass}">${escapeHtml(tokenLabel)}</span>
+          </div>
+          ${alertsHtml}
+          ${recHtml}
+        </article>
+      `;
+    })
+    .join("");
+}
+
+async function loadPlatformHealth(forceRefresh = false) {
+  if (!el.platformHealthGrid) return;
+  if (el.refreshPlatformHealthBtn) {
+    el.refreshPlatformHealthBtn.disabled = true;
+  }
+  try {
+    const data = await apiJson(`/api/platform-health?refresh=${forceRefresh ? "true" : "false"}`);
+    renderPlatformHealth(data);
+  } catch (err) {
+    if (el.platformHealthSummary) {
+      el.platformHealthSummary.textContent = "Health Check Error";
+    }
+    el.platformHealthGrid.innerHTML = `<div class="error-banner" style="grid-column: 1 / -1">Unable to load platform health: ${escapeHtml(err.message)}</div>`;
+  } finally {
+    if (el.refreshPlatformHealthBtn) {
+      el.refreshPlatformHealthBtn.disabled = false;
+    }
+  }
+}
+
 async function loadQueue() {
   const rawItems = await apiJson("/api/queue?active_only=true");
   const items = rawItems.filter((item) => item.status !== "published" && item.status !== "dry_run");
@@ -707,10 +814,26 @@ async function loadQueue() {
   }
 
   el.queueTbody.innerHTML = items
-    .map((item) => {
+    .map((item, idx) => {
       const modeBadge = item.dry_run
         ? '<span class="pill pill-safe">DRY_RUN</span>'
         : '<span class="pill pill-live">LIVE</span>';
+      const viralScore = Number.isFinite(Number(item.viral_score))
+        ? Math.round(Number(item.viral_score))
+        : 0;
+      const scoreBadgeClass = viralScore >= 85 ? "score-pill score-high" : "score-pill";
+      const durSeconds = Number(item.duration);
+      const durChip =
+        Number.isFinite(durSeconds) && durSeconds > 0
+          ? `<span class="tag-chip neutral">${Math.round(durSeconds)}s</span>`
+          : "";
+      const priorityRow = `
+        <div class="queue-priority-row">
+          <span class="rank-chip">#${idx + 1}</span>
+          <span class="${scoreBadgeClass}">${escapeHtml(viralScore)}/100 Viral</span>
+          ${durChip}
+        </div>
+      `;
       const metaBits = [
         item.creator ? `@${escapeHtml(item.creator)}` : null,
         item.game ? escapeHtml(item.game) : null,
@@ -722,37 +845,38 @@ async function loadQueue() {
       const platformChips = renderPlatformChips(item.platform_results);
       const detailBits = [];
       if (item.external_post_id) {
-        detailBits.push(`<div class="mono" style="color:#6ee7b7">${escapeHtml(item.external_post_id)}</div>`);
+        detailBits.push(`<div class="mono text-success">${escapeHtml(item.external_post_id)}</div>`);
       }
       if (item.last_error) {
-        detailBits.push(`<div class="mono" style="color:#fca5a5">${escapeHtml(item.last_error)}</div>`);
+        detailBits.push(`<div class="mono text-danger">${escapeHtml(item.last_error)}</div>`);
       }
       const schedIso = item.next_attempt_at || item.next_retry_at;
       if (schedIso) {
         detailBits.push(
-          `<div class="mono" style="color:#67e8f9">Scheduled: ${escapeHtml(formatTimestamp(schedIso))} (${escapeHtml(formatCountdown(schedIso))})</div>`,
+          `<div class="mono text-info">Scheduled: ${escapeHtml(formatTimestamp(schedIso))} (${escapeHtml(formatCountdown(schedIso))})</div>`,
         );
       } else if (!detailBits.length) {
-        detailBits.push('<span class="mono">ready</span>');
+        detailBits.push('<span class="mono text-muted">ready</span>');
       }
       const detail = `${detailBits.join("")}${platformChips}`;
 
       const canRetry = item.status === "failed" || item.status === "retry" || item.status === "partial";
       const retryBtn = canRetry
         ? `<button type="button" class="btn btn-ghost btn-sm retry-btn" data-job-id="${escapeHtml(item.job_id)}">Retry</button>`
-        : '<span class="mono">-</span>';
+        : '<span class="mono text-muted">-</span>';
 
       return `
         <tr>
           <td>
+            ${priorityRow}
             <strong>${escapeHtml(item.clip_id)}</strong>
-            <div class="mono">${escapeHtml(item.job_id)}</div>
+            <div class="mono text-muted">${escapeHtml(item.job_id)}</div>
           </td>
           <td>${metaBits || "-"}</td>
           <td>
             ${item.title ? `<div><strong>${escapeHtml(item.title)}</strong></div>` : ""}
             <div>${escapeHtml(item.description || item.caption)}</div>
-            ${tagsText ? `<div class="mono" style="color:#a5b4fc">${escapeHtml(tagsText)}</div>` : ""}
+            ${tagsText ? `<div class="mono text-accent">${escapeHtml(tagsText)}</div>` : ""}
           </td>
           <td>${modeBadge}</td>
           <td><span class="status-pill status-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></td>
@@ -767,7 +891,7 @@ async function loadQueue() {
 
 function renderPublishedPlatformCell(info) {
   if (!info) {
-    return '<span class="mono" style="color:#9aa7c2">-</span>';
+    return '<span class="mono text-muted">-</span>';
   }
   const st = info.status || "published";
   const postId = info.platform_post_id || info.post_id || "";
@@ -775,7 +899,7 @@ function renderPublishedPlatformCell(info) {
   const idHtml = postUrl
     ? `<div><a class="platform-link" href="${escapeHtml(postUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(postId || "View Post")}</a></div>`
     : postId
-      ? `<div class="mono" style="color:#9aa7c2">${escapeHtml(postId)}</div>`
+      ? `<div class="mono text-muted">${escapeHtml(postId)}</div>`
       : "";
   return `<span class="status-pill status-${escapeHtml(st)}">${escapeHtml(st)}</span>${idHtml}`;
 }
@@ -821,7 +945,7 @@ async function loadPublished() {
           </td>
           <td>
             ${item.creator ? `<div>@${escapeHtml(item.creator)}</div>` : ""}
-            ${item.game ? `<div class="mono" style="color:#9aa7c2">${escapeHtml(item.game)}</div>` : ""}
+            ${item.game ? `<div class="mono text-muted">${escapeHtml(item.game)}</div>` : ""}
             ${!item.creator && !item.game ? "-" : ""}
           </td>
           <td class="mono">${escapeHtml(publishedWhen)}</td>
@@ -831,7 +955,7 @@ async function loadPublished() {
           <td>${renderPublishedPlatformCell(pr.instagram)}</td>
           <td>
             ${modeBadge}
-            ${item.external_post_id ? `<div class="mono" style="margin-top:4px;color:#6ee7b7">${escapeHtml(item.external_post_id)}</div>` : ""}
+            ${item.external_post_id ? `<div class="mono text-success" style="margin-top:4px">${escapeHtml(item.external_post_id)}</div>` : ""}
           </td>
         </tr>
       `;
@@ -859,7 +983,7 @@ function formatCompactNumber(value) {
 
 function renderAnalyticsPlatformCell(info) {
   if (!info) {
-    return '<span class="mono" style="color:#9aa7c2">-</span>';
+    return '<span class="mono text-muted">-</span>';
   }
   const viewsHtml = info.post_url
     ? `<a class="platform-link stat-views" href="${escapeHtml(info.post_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(formatCompactNumber(info.views))} views</a>`
@@ -935,7 +1059,7 @@ function renderAnalytics(data) {
         ? '<span class="status-pill status-retry">Unavailable</span>'
         : `<span class="status-pill status-published">${escapeHtml(p.posts_count || 0)} posts</span>`;
       const body = p.analytics_unavailable
-        ? `<div class="mono" style="color:#fde68a">${escapeHtml(p.unavailable_reason || "Analytics unavailable on this plan.")}</div>`
+        ? `<div class="mono text-warn">${escapeHtml(p.unavailable_reason || "Analytics unavailable on this plan.")}</div>`
         : `
           <div class="plat-stats-grid">
             <div class="plat-stat"><span>Views</span><strong>${escapeHtml(formatCompactNumber(p.views))}</strong></div>
@@ -943,14 +1067,14 @@ function renderAnalytics(data) {
             <div class="plat-stat"><span>Comments</span><strong>${escapeHtml(formatCompactNumber(p.comments))}</strong></div>
             <div class="plat-stat"><span>Shares</span><strong>${escapeHtml(formatCompactNumber(p.shares))}</strong></div>
           </div>
-          <div class="mono" style="color:#67e8f9">Engagement: ${escapeHtml(Number(p.engagement_rate || 0).toFixed(2))}%</div>
+          <div class="mono text-accent">Engagement: ${escapeHtml(Number(p.engagement_rate || 0).toFixed(2))}%</div>
         `;
       return `
         <article class="platform-card">
           <div class="platform-card-head">
             <div>
               <div class="platform-title">${escapeHtml(plat)}</div>
-              <div class="mono" style="color:#9aa7c2">${escapeHtml(acctLabel)}</div>
+              <div class="mono text-muted">${escapeHtml(acctLabel)}</div>
             </div>
             ${statusBadge}
           </div>
@@ -1000,7 +1124,7 @@ function renderAnalyticsTable() {
           <td>
             <strong>${escapeHtml(v.title || v.clip_id || v.key)}</strong>
             ${v.clip_id ? `<div class="mono">${escapeHtml(v.clip_id)}</div>` : ""}
-            ${metaLine ? `<div class="mono" style="color:#9aa7c2">${escapeHtml(metaLine)}</div>` : ""}
+            ${metaLine ? `<div class="mono text-muted">${escapeHtml(metaLine)}</div>` : ""}
           </td>
           <td>${renderAnalyticsPlatformCell(plats.youtube)}</td>
           <td>${renderAnalyticsPlatformCell(plats.facebook)}</td>
@@ -1008,9 +1132,9 @@ function renderAnalyticsTable() {
           <td>${renderAnalyticsPlatformCell(plats.instagram)}</td>
           <td>
             <div class="stat-cell">
-              <span class="stat-views" style="color:#6ee7b7">${escapeHtml(formatCompactNumber(tot.views))} views</span>
+              <span class="stat-views text-success">${escapeHtml(formatCompactNumber(tot.views))} views</span>
               <span class="stat-sub">${escapeHtml(formatCompactNumber(tot.likes))}L &middot; ${escapeHtml(formatCompactNumber(tot.comments))}C &middot; ${escapeHtml(formatCompactNumber(tot.shares))}S</span>
-              <span class="stat-sub" style="color:#67e8f9">${escapeHtml(Number(tot.engagement_rate || 0).toFixed(2))}% ER</span>
+              <span class="stat-sub text-accent">${escapeHtml(Number(tot.engagement_rate || 0).toFixed(2))}% ER</span>
             </div>
           </td>
         </tr>
@@ -1337,6 +1461,7 @@ el.processQueueBtn.addEventListener("click", async () => {
       state.route === "shorts" ? loadClips() : loadShortsCount(),
       loadPublisherState(),
       loadPublishedCount(),
+      loadPlatformHealth(false),
     ]);
   } catch (err) {
     setFeedback(el.queueFeedback, `Queue processing failed: ${err.message}`, true);
@@ -1362,6 +1487,7 @@ if (el.forcePublishBtn) {
         state.route === "shorts" ? loadClips() : loadShortsCount(),
         loadPublisherState(),
         loadPublishedCount(),
+        loadPlatformHealth(false),
       ]);
       refreshedAfter = true;
       const paused = Boolean(result && result.state && result.state.publish_paused);
@@ -1427,7 +1553,7 @@ el.resumePublishingBtn.addEventListener("click", async () => {
     state.publisherState = await apiJson("/api/queue/resume", { method: "POST" });
     renderPublisherState();
     setFeedback(el.queueFeedback, "Publishing resumed — halted clip ready for next publish cycle.");
-    await loadQueue();
+    await Promise.all([loadQueue(), loadPlatformHealth(false)]);
   } catch (err) {
     setFeedback(el.queueFeedback, `Failed to resume publishing: ${err.message}`, true);
   } finally {
@@ -1443,12 +1569,18 @@ el.queueTbody.addEventListener("click", async (event) => {
   try {
     await apiJson(`/api/queue/${encodeURIComponent(jobId)}/retry`, { method: "POST" });
     setFeedback(el.queueFeedback, `Re-queued ${jobId} for retry.`);
-    await Promise.all([loadQueue(), loadPublisherState()]);
+    await Promise.all([loadQueue(), loadPublisherState(), loadPlatformHealth(false)]);
   } catch (err) {
     setFeedback(el.queueFeedback, `Retry failed: ${err.message}`, true);
     btn.disabled = false;
   }
 });
+
+if (el.refreshPlatformHealthBtn) {
+  el.refreshPlatformHealthBtn.addEventListener("click", () => {
+    loadPlatformHealth(true).catch(() => {});
+  });
+}
 
 el.includeDryRunToggle.addEventListener("change", () => {
   loadPublished().catch(() => {});
@@ -1462,6 +1594,7 @@ async function init() {
   setRoute(state.route, false, { load: false });
   const initialLoads = [
     loadStatus(),
+    loadPlatformHealth(false),
     loadSourceQueue(),
     loadJobs(),
     loadQueue(),
@@ -1481,6 +1614,7 @@ async function init() {
     loadPublisherState().catch(() => {});
     loadQueue().catch(() => {});
     loadPublishedCount().catch(() => {});
+    loadPlatformHealth(false).catch(() => {});
     if (state.route === "shorts") {
       loadClips().catch(() => {});
     } else {
