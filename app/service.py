@@ -820,19 +820,38 @@ class PipelineService:
         except ValueError:
             return f"/clips/{path.name}"
 
+    def _clip_queue_statuses(self) -> dict[str, tuple[str, bool]]:
+        if hasattr(self.queue, "list_clip_statuses"):
+            return self.queue.list_clip_statuses()
+        statuses: dict[str, tuple[str, bool]] = {}
+        for item in self.queue.list_items(limit=10000):
+            statuses.setdefault(item.clip_id, (item.status, item.dry_run))
+        return statuses
+
+    def count_clips(self, *, include_published: bool = False) -> int:
+        """Count rendered clips, excluding already-published items by default."""
+        queue_statuses = self._clip_queue_statuses()
+        total = 0
+        for job in self.list_jobs():
+            for render in job.rendered_clips:
+                status_entry = queue_statuses.get(render.clip_id)
+                publish_status = status_entry[0] if status_entry else "not_queued"
+                if not include_published and publish_status == "published":
+                    continue
+                total += 1
+        return total
+
     def list_clips(self, *, include_published: bool = True) -> list[dict[str, Any]]:
         """Return rendered clips joined with viral metadata, preview URLs, and queue status."""
-        queue_by_clip: dict[str, PublishItem] = {}
-        for item in self.queue.list_items(limit=500):
-            queue_by_clip.setdefault(item.clip_id, item)
+        queue_statuses = self._clip_queue_statuses()
         results: list[dict[str, Any]] = []
 
         for job in self.list_jobs():
             candidates_by_id = {c.clip_id: c for c in job.candidates}
             for render in job.rendered_clips:
                 cand = candidates_by_id.get(render.clip_id)
-                pub = queue_by_clip.get(render.clip_id)
-                publish_status = pub.status if pub else "not_queued"
+                status_entry = queue_statuses.get(render.clip_id)
+                publish_status = status_entry[0] if status_entry else "not_queued"
                 if not include_published and publish_status == "published":
                     continue
                 video_exists = Path(render.output_path).is_file()
@@ -865,7 +884,7 @@ class PipelineService:
                         "ass_url": self._to_clip_url(render.ass_path) if ass_exists else None,
                         "preview_urls": preview_urls,
                         "publish_status": publish_status,
-                        "dry_run": pub.dry_run if pub else job.dry_run,
+                        "dry_run": status_entry[1] if status_entry else job.dry_run,
                     }
                 )
         return results

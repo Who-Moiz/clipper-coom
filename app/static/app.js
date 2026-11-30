@@ -1,6 +1,7 @@
 const STAGE_ORDER = ["ingest", "transcribe", "select", "render", "queue"];
 
 function getRouteFromPath(pathname) {
+  if (pathname === "/shorts") return "shorts";
   if (pathname === "/published") return "published";
   if (pathname === "/analytics") return "analytics";
   return "dashboard";
@@ -16,6 +17,9 @@ const state = {
   analyticsData: null,
   bestTimesData: null,
   activeJobId: null,
+  shortsCount: 0,
+  shortsLoaded: false,
+  clipsRenderSignature: "",
   pollTimer: null,
   countdownTimer: null,
   idleTimer: null,
@@ -24,10 +28,13 @@ const state = {
 
 const el = {
   navDashboard: document.getElementById("nav-dashboard"),
+  navShorts: document.getElementById("nav-shorts"),
   navPublished: document.getElementById("nav-published"),
   navAnalytics: document.getElementById("nav-analytics"),
+  shortsNavBadge: document.getElementById("shorts-nav-badge"),
   publishedNavBadge: document.getElementById("published-nav-badge"),
   viewDashboard: document.getElementById("view-dashboard"),
+  viewShorts: document.getElementById("view-shorts"),
   viewPublished: document.getElementById("view-published"),
   viewAnalytics: document.getElementById("view-analytics"),
   dryRunBadge: document.getElementById("dry-run-badge"),
@@ -70,6 +77,7 @@ const el = {
   activeJobWarnings: document.getElementById("active-job-warnings"),
   activeJobError: document.getElementById("active-job-error"),
   activeJobLogs: document.getElementById("active-job-logs"),
+  clipsFeedback: document.getElementById("clips-feedback"),
   clipsGrid: document.getElementById("clips-grid"),
   clipsCount: document.getElementById("clips-count"),
   refreshClipsBtn: document.getElementById("refresh-clips-btn"),
@@ -154,27 +162,40 @@ function setFeedback(target, message, isError = false) {
   target.classList.toggle("error", isError);
 }
 
-function setRoute(route, push = false) {
-  const nextRoute = route === "published" || route === "analytics" ? route : "dashboard";
+function setRoute(route, push = false, { load = true } = {}) {
+  const nextRoute =
+    route === "shorts" || route === "published" || route === "analytics" ? route : "dashboard";
   state.route = nextRoute;
 
+  const isShorts = nextRoute === "shorts";
   const isPublished = nextRoute === "published";
   const isAnalytics = nextRoute === "analytics";
   el.navDashboard.classList.toggle("active", nextRoute === "dashboard");
+  if (el.navShorts) el.navShorts.classList.toggle("active", isShorts);
   el.navPublished.classList.toggle("active", isPublished);
   el.navAnalytics.classList.toggle("active", isAnalytics);
   el.viewDashboard.classList.toggle("hidden", nextRoute !== "dashboard");
+  if (el.viewShorts) el.viewShorts.classList.toggle("hidden", !isShorts);
   el.viewPublished.classList.toggle("hidden", !isPublished);
   el.viewAnalytics.classList.toggle("hidden", !isAnalytics);
 
   if (push) {
-    const targetPath = isPublished ? "/published" : isAnalytics ? "/analytics" : "/";
+    const targetPath = isShorts
+      ? "/shorts"
+      : isPublished
+        ? "/published"
+        : isAnalytics
+          ? "/analytics"
+          : "/";
     if (window.location.pathname !== targetPath) {
       window.history.pushState({ route: nextRoute }, "", targetPath);
     }
   }
 
-  if (isPublished) {
+  if (!load) return;
+  if (isShorts) {
+    loadClips().catch((err) => setFeedback(el.clipsFeedback, `Failed to load clips: ${err.message}`, true));
+  } else if (isPublished) {
     loadPublished().catch(() => {});
   } else if (isAnalytics) {
     loadAnalytics(false).catch(() => {});
@@ -451,7 +472,7 @@ function updateFastPolling() {
         await Promise.all([
           loadSourceQueue(),
           loadJobs(),
-          loadClips(),
+          state.route === "shorts" ? loadClips() : loadShortsCount(),
           loadQueue(),
           loadPublisherState(),
           loadPublishedCount(),
@@ -546,65 +567,120 @@ async function loadJobs() {
   updateFastPolling();
 }
 
-async function loadClips() {
-  const rawClips = await apiJson("/api/clips");
-  const clips = rawClips.filter((c) => c.publish_status !== "published");
-  el.clipsCount.textContent = `${clips.length} ${clips.length === 1 ? "clip" : "clips"}`;
-
-  if (!clips.length) {
-    el.clipsGrid.innerHTML =
-      '<div class="empty-state">No pending clips on dashboard. Published clips move automatically to the Published History tab.</div>';
-    return;
+function updateShortsCountUI(count) {
+  const safeCount = Math.max(0, Number(count) || 0);
+  state.shortsCount = safeCount;
+  if (el.shortsNavBadge) {
+    el.shortsNavBadge.textContent = String(safeCount);
+    el.shortsNavBadge.classList.toggle("hidden", safeCount === 0);
   }
+  if (el.clipsCount) {
+    el.clipsCount.textContent = `${safeCount} ${safeCount === 1 ? "pending clip" : "pending clips"}`;
+  }
+}
 
-  el.clipsGrid.innerHTML = clips
-    .map((clip) => {
-      const posterUrl = clip.preview_urls && clip.preview_urls.length ? clip.preview_urls[0] : "";
-      const poster = posterUrl ? `poster="${escapeHtml(posterUrl)}"` : "";
-      const hasVideo = Boolean(clip.video_url) && clip.video_available !== false;
-      const mediaElement = hasVideo
-        ? `<video controls preload="metadata" playsinline ${poster} src="${escapeHtml(clip.video_url)}"></video>`
-        : posterUrl
-          ? `<div class="clip-media-cleaned"><img src="${escapeHtml(posterUrl)}" alt="Preview for ${escapeHtml(clip.title || clip.clip_id)}"><div class="cleaned-banner">${escapeHtml(clip.publish_status || "queued")}</div></div>`
-          : `<div class="clip-media-cleaned"><div class="cleaned-banner">${escapeHtml(clip.publish_status || "queued")}</div></div>`;
-      const score = Number.isFinite(clip.viral_score) ? Math.round(clip.viral_score) : "-";
-      const thumbs = (clip.preview_urls || [])
-        .slice(0, 3)
-        .map(
-          (url, idx) =>
-            `<img src="${escapeHtml(url)}" alt="Preview frame ${idx + 1} for ${escapeHtml(clip.title)}" loading="lazy">`,
-        )
-        .join("");
-      const tags = (clip.tags || [])
-        .slice(0, 4)
-        .map((t) => `<span class="tag-chip">#${escapeHtml(t.replace(/^#/, ""))}</span>`)
-        .join("");
+async function loadShortsCount() {
+  try {
+    const data = await apiJson("/api/clips/count");
+    if (state.route !== "shorts") {
+      updateShortsCountUI(data && typeof data.count === "number" ? data.count : 0);
+    }
+  } catch {
+    // Ignore nav badge fetch hiccups
+  }
+}
 
-      return `
-        <article class="clip-card">
-          <div class="clip-media">
-            ${mediaElement}
-            <div class="clip-badges">
-              <span class="score-pill">${escapeHtml(score)}/100 Viral</span>
-              <span class="meta-pill">${escapeHtml(clip.framing_mode)} &middot; ${escapeHtml(clip.encoder_used)}</span>
-            </div>
-          </div>
-          <div class="clip-body">
-            <h3 class="clip-title">${escapeHtml(clip.title || clip.clip_id)}</h3>
-            ${clip.hook ? `<p class="clip-hook">&ldquo;${escapeHtml(clip.hook)}&rdquo;</p>` : ""}
-            <p class="clip-reason">${escapeHtml(clip.reason || "")}</p>
-            <div class="chip-row">
-              ${clip.creator ? `<span class="tag-chip neutral">@${escapeHtml(clip.creator)}</span>` : ""}
-              ${clip.game ? `<span class="tag-chip neutral">${escapeHtml(clip.game)}</span>` : ""}
-              <span class="tag-chip neutral">${Number(clip.duration || 0).toFixed(1)}s &middot; ${escapeHtml(clip.width)}&times;${escapeHtml(clip.height)}</span>
-              ${tags}
-            </div>
-            ${thumbs ? `<div class="thumb-strip">${thumbs}</div>` : ""}
-          </div>
-        </article>
-      `;
-    })
+function renderClipCard(clip) {
+  const posterUrl = clip.preview_urls && clip.preview_urls.length ? clip.preview_urls[0] : "";
+  const poster = posterUrl ? `poster="${escapeHtml(posterUrl)}"` : "";
+  const hasVideo = Boolean(clip.video_url) && clip.video_available !== false;
+  const rawStatus = String(clip.publish_status || "not_queued");
+  const statusLabel = rawStatus.replace(/_/g, " ");
+  const mediaElement = hasVideo
+    ? `<video controls preload="metadata" playsinline ${poster} src="${escapeHtml(clip.video_url)}"></video>`
+    : posterUrl
+      ? `<div class="clip-media-cleaned"><img src="${escapeHtml(posterUrl)}" alt="Preview for ${escapeHtml(clip.title || clip.clip_id)}"><div class="cleaned-banner">${escapeHtml(statusLabel)}</div></div>`
+      : `<div class="clip-media-cleaned"><div class="cleaned-banner">${escapeHtml(statusLabel)}</div></div>`;
+  const score = Number.isFinite(clip.viral_score) ? Math.round(clip.viral_score) : "-";
+  const thumbs = (clip.preview_urls || [])
+    .slice(0, 3)
+    .map(
+      (url, idx) =>
+        `<img src="${escapeHtml(url)}" alt="Preview frame ${idx + 1} for ${escapeHtml(clip.title)}" loading="lazy">`,
+    )
     .join("");
+  const tags = (clip.tags || [])
+    .slice(0, 4)
+    .map((t) => `<span class="tag-chip">#${escapeHtml(t.replace(/^#/, ""))}</span>`)
+    .join("");
+
+  return `
+    <article class="clip-card">
+      <div class="clip-media">
+        ${mediaElement}
+        <div class="clip-badges">
+          <span class="score-pill">${escapeHtml(score)}/100 Viral</span>
+          <span class="meta-pill">${escapeHtml(clip.framing_mode)} &middot; ${escapeHtml(clip.encoder_used)}</span>
+        </div>
+      </div>
+      <div class="clip-body">
+        <h3 class="clip-title">${escapeHtml(clip.title || clip.clip_id)}</h3>
+        ${clip.hook ? `<p class="clip-hook">&ldquo;${escapeHtml(clip.hook)}&rdquo;</p>` : ""}
+        <p class="clip-reason">${escapeHtml(clip.reason || "")}</p>
+        <div class="chip-row">
+          <span class="status-pill status-${escapeHtml(rawStatus)}">${escapeHtml(statusLabel)}</span>
+          ${clip.creator ? `<span class="tag-chip neutral">@${escapeHtml(clip.creator)}</span>` : ""}
+          ${clip.game ? `<span class="tag-chip neutral">${escapeHtml(clip.game)}</span>` : ""}
+          <span class="tag-chip neutral">${Number(clip.duration || 0).toFixed(1)}s &middot; ${escapeHtml(clip.width)}&times;${escapeHtml(clip.height)}</span>
+          ${tags}
+        </div>
+        ${thumbs ? `<div class="thumb-strip">${thumbs}</div>` : ""}
+      </div>
+    </article>
+  `;
+}
+
+async function loadClips({ forceRender = false } = {}) {
+  if (!state.shortsLoaded && el.clipsGrid) {
+    el.clipsGrid.innerHTML = '<div class="empty-state">Loading pending 9:16 shorts...</div>';
+  }
+  if (el.refreshClipsBtn) {
+    el.refreshClipsBtn.disabled = true;
+  }
+  try {
+    const rawClips = await apiJson("/api/clips");
+    const clips = (rawClips || []).filter((c) => c.publish_status !== "published");
+    updateShortsCountUI(clips.length);
+    setFeedback(el.clipsFeedback, "");
+
+    const renderSig = JSON.stringify(
+      clips.map((c) => [
+        c.clip_id,
+        c.publish_status,
+        c.video_available,
+        c.video_url,
+        c.title,
+        (c.preview_urls || []).length,
+      ]),
+    );
+    if (!forceRender && state.shortsLoaded && renderSig === state.clipsRenderSignature) {
+      return;
+    }
+    state.clipsRenderSignature = renderSig;
+    state.shortsLoaded = true;
+
+    if (!clips.length) {
+      el.clipsGrid.innerHTML =
+        '<div class="empty-state">No pending 9:16 shorts awaiting publication. Already-published clips move automatically to Published History.</div>';
+      return;
+    }
+
+    el.clipsGrid.innerHTML = clips.map((clip) => renderClipCard(clip)).join("");
+  } finally {
+    if (el.refreshClipsBtn) {
+      el.refreshClipsBtn.disabled = false;
+    }
+  }
 }
 
 function renderPlatformChips(platformResults) {
@@ -1058,6 +1134,13 @@ el.navDashboard.addEventListener("click", (event) => {
   setRoute("dashboard", true);
 });
 
+if (el.navShorts) {
+  el.navShorts.addEventListener("click", (event) => {
+    event.preventDefault();
+    setRoute("shorts", true);
+  });
+}
+
 el.navPublished.addEventListener("click", (event) => {
   event.preventDefault();
   setRoute("published", true);
@@ -1132,7 +1215,12 @@ el.jobForm.addEventListener("submit", async (event) => {
       el.formFeedback,
       `Added ${queued.length} link(s) to FIFO Link Queue (${el.dryRunToggle.checked ? "DRY_RUN" : "LIVE"}).`,
     );
-    await Promise.all([loadSourceQueue(), loadJobs(), loadClips(), loadQueue()]);
+    await Promise.all([
+      loadSourceQueue(),
+      loadJobs(),
+      state.route === "shorts" ? loadClips() : loadShortsCount(),
+      loadQueue(),
+    ]);
   } catch (err) {
     setFeedback(el.formFeedback, `Submission failed: ${err.message}`, true);
   } finally {
@@ -1221,9 +1309,13 @@ el.jobSelect.addEventListener("change", () => {
   selectJobById(el.jobSelect.value, { scrollToMonitor: false });
 });
 
-el.refreshClipsBtn.addEventListener("click", () => {
-  loadClips().catch((err) => setFeedback(el.formFeedback, err.message, true));
-});
+if (el.refreshClipsBtn) {
+  el.refreshClipsBtn.addEventListener("click", () => {
+    loadClips({ forceRender: true }).catch((err) =>
+      setFeedback(el.clipsFeedback, `Failed to load clips: ${err.message}`, true),
+    );
+  });
+}
 
 el.refreshQueueBtn.addEventListener("click", () => {
   Promise.all([loadQueue(), loadPublisherState()]).catch((err) =>
@@ -1240,7 +1332,12 @@ el.processQueueBtn.addEventListener("click", async () => {
       el.queueFeedback,
       `Processed ${result.count} clip(s) (${result.dry_run ? "DRY_RUN" : "LIVE"}).`,
     );
-    await Promise.all([loadQueue(), loadClips(), loadPublisherState(), loadPublishedCount()]);
+    await Promise.all([
+      loadQueue(),
+      state.route === "shorts" ? loadClips() : loadShortsCount(),
+      loadPublisherState(),
+      loadPublishedCount(),
+    ]);
   } catch (err) {
     setFeedback(el.queueFeedback, `Queue processing failed: ${err.message}`, true);
   } finally {
@@ -1260,7 +1357,12 @@ if (el.forcePublishBtn) {
         state.publisherState = result.state;
         renderPublisherState();
       }
-      await Promise.all([loadQueue(), loadClips(), loadPublisherState(), loadPublishedCount()]);
+      await Promise.all([
+        loadQueue(),
+        state.route === "shorts" ? loadClips() : loadShortsCount(),
+        loadPublisherState(),
+        loadPublishedCount(),
+      ]);
       refreshedAfter = true;
       const paused = Boolean(result && result.state && result.state.publish_paused);
       const firstItem = result && result.processed && result.processed[0];
@@ -1357,28 +1459,33 @@ el.refreshPublishedBtn.addEventListener("click", () => {
 });
 
 async function init() {
-  setRoute(state.route, false);
-  await Promise.all([
+  setRoute(state.route, false, { load: false });
+  const initialLoads = [
     loadStatus(),
     loadSourceQueue(),
     loadJobs(),
-    loadClips(),
     loadQueue(),
     loadPublisherState(),
     loadPublishedCount(),
-  ]);
+    state.route === "shorts" ? loadClips() : loadShortsCount(),
+  ];
   if (state.route === "published") {
-    await loadPublished();
+    initialLoads.push(loadPublished());
   } else if (state.route === "analytics") {
-    await loadAnalytics(false);
+    initialLoads.push(loadAnalytics(false));
   }
+  await Promise.all(initialLoads);
 
   state.countdownTimer = setInterval(renderPublisherState, 1000);
   state.idleTimer = setInterval(() => {
     loadPublisherState().catch(() => {});
     loadQueue().catch(() => {});
-    loadClips().catch(() => {});
     loadPublishedCount().catch(() => {});
+    if (state.route === "shorts") {
+      loadClips().catch(() => {});
+    } else {
+      loadShortsCount().catch(() => {});
+    }
     if (state.route === "published") {
       loadPublished().catch(() => {});
     }

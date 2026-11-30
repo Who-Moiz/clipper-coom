@@ -465,6 +465,19 @@ class PublishQueue:
             ).fetchall()
             return [_row_to_item(row) for row in rows]
 
+    def list_clip_statuses(self) -> dict[str, tuple[str, bool]]:
+        """Return newest-first (status, dry_run) keyed by clip_id across all queue rows."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT clip_id, status, dry_run FROM publish_queue ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
+        statuses: dict[str, tuple[str, bool]] = {}
+        for row in rows:
+            clip_id = str(row["clip_id"])
+            if clip_id not in statuses:
+                statuses[clip_id] = (str(row["status"]), bool(row["dry_run"]))
+        return statuses
+
     def list_published_items(
         self,
         *,

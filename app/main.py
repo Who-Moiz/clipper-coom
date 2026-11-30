@@ -73,6 +73,7 @@ def create_app(
         application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @application.get("/", include_in_schema=False)
+    @application.get("/shorts", include_in_schema=False)
     @application.get("/published", include_in_schema=False)
     @application.get("/analytics", include_in_schema=False)
     def serve_dashboard() -> FileResponse:
@@ -183,6 +184,13 @@ def create_app(
         include_published: bool = Query(default=False),
     ) -> list[dict[str, Any]]:
         return _get_service(request).list_clips(include_published=include_published)
+
+    @application.get("/api/clips/count")
+    def count_clips(
+        request: Request,
+        include_published: bool = Query(default=False),
+    ) -> dict[str, int]:
+        return {"count": _get_service(request).count_clips(include_published=include_published)}
 
     @application.get("/api/source-queue", response_model=list[SourceQueueItem])
     def list_source_queue(

@@ -90,6 +90,33 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         assert "/static/app.js" in index_resp.text
         assert "/static/styles.css" in index_resp.text
 
+        html_text = index_resp.text
+        dash_start = html_text.index('id="view-dashboard"')
+        shorts_start = html_text.index('id="view-shorts"')
+        published_start = html_text.index('id="view-published"')
+        dashboard_section = html_text[dash_start:shorts_start]
+        shorts_section = html_text[shorts_start:published_start]
+
+        # Dashboard retains core workflow panels while Generated 9:16 Shorts lives exclusively on /shorts
+        assert "New Clipping Pipeline" in dashboard_section
+        assert "source-queue-section" in dashboard_section
+        assert "active-job-logs" in dashboard_section
+        assert "Zernio Publish Queue (Pending Only)" in dashboard_section
+        assert 'id="clips-grid"' not in dashboard_section
+        assert "Generated 9:16 Shorts" not in dashboard_section
+
+        assert 'id="nav-shorts"' in html_text
+        assert 'id="shorts-nav-badge"' in html_text
+        assert "Generated Shorts" in html_text
+        assert "Generated 9:16 Shorts" in shorts_section
+        assert 'id="clips-grid"' in shorts_section
+        assert 'id="clips-count"' in shorts_section
+        assert 'id="refresh-clips-btn"' in shorts_section
+
+        shorts_page = client.get("/shorts")
+        assert shorts_page.status_code == 200
+        assert "Generated 9:16 Shorts" in shorts_page.text
+
         published_page = client.get("/published")
         assert published_page.status_code == 200
         assert "Published History" in published_page.text
@@ -117,9 +144,12 @@ def test_dashboard_and_static_assets(tmp_path: Path) -> None:
         js_resp = client.get("/static/app.js")
         assert js_resp.status_code == 200
         assert "/api/jobs" in js_resp.text
+        assert "/api/clips/count" in js_resp.text
         assert "/api/analytics/best-times" in js_resp.text
         assert "/api/source-queue/clear-finished" in js_resp.text
         assert "selectJobById" in js_resp.text
+        assert "loadShortsCount" in js_resp.text
+        assert 'state.route === "shorts" ? loadClips() : loadShortsCount()' in js_resp.text
         assert "clear-finished-sources-btn" in index_resp.text
         assert "force-publish-btn" in index_resp.text
         assert "adaptive-cap-badge" in index_resp.text
@@ -2286,3 +2316,160 @@ def test_api_adaptive_cap_207_restriction_and_reset_endpoint(tmp_path: Path, mon
 
         # Subsequent forced publish returns HTTP 409 cleanly until resumed.
         assert client.post("/api/queue/force-publish-next").status_code == 409
+
+
+def test_shorts_tab_pending_filter_statuses_and_count_endpoint(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    svc = app.state.service
+
+    out_dir = settings.OUTPUT_DIR / "shorts_filter"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clip_specs = [
+        ("clip-pub", "Published Clip"),
+        ("clip-pending", "Pending Clip"),
+        ("clip-partial", "Partial Clip"),
+        ("clip-failed", "Failed Clip"),
+        ("clip-processing", "Processing Clip"),
+        ("clip-unqueued", "Unqueued Clip"),
+    ]
+    renders: list[RenderResult] = []
+    candidates: list[ClipCandidate] = []
+    paths_by_id: dict[str, Path] = {}
+    for idx, (cid, title) in enumerate(clip_specs):
+        mp4 = out_dir / f"{cid}.mp4"
+        mp4.write_bytes(b"mp4bytes")
+        paths_by_id[cid] = mp4
+        candidates.append(
+            ClipCandidate(
+                clip_id=cid,
+                start=float(idx * 50),
+                end=float(idx * 50 + 40),
+                duration=40.0,
+                title=title,
+                hook=title,
+                reason="Test clip",
+                viral_score=90.0 - idx,
+                tags=["gaming"],
+            )
+        )
+        renders.append(
+            RenderResult(
+                clip_id=cid,
+                output_path=str(mp4),
+                width=1080,
+                height=1920,
+                duration=40.0,
+                encoder_used="libx264",
+                framing_mode="split_screen",
+            )
+        )
+
+    svc._save_job(
+        PipelineJobStatus(
+            job_id="job_shorts_filter",
+            source="https://youtube.com/watch?v=shorts1",
+            stage="queue",
+            status="completed",
+            candidates=candidates,
+            rendered_clips=renders,
+            dry_run=False,
+        )
+    )
+
+    pub_item = svc.queue.enqueue(
+        clip_id="clip-pub",
+        pipeline_job_id="job_shorts_filter",
+        video_path=str(paths_by_id["clip-pub"]),
+        title="Published Clip",
+        caption="Published Clip",
+        platforms=["youtube", "tiktok"],
+        dry_run=False,
+    )
+    svc.queue.mark_succeeded(pub_item.job_id, external_post_id="z_pub", dry_run=False)
+
+    svc.queue.enqueue(
+        clip_id="clip-pending",
+        pipeline_job_id="job_shorts_filter",
+        video_path=str(paths_by_id["clip-pending"]),
+        title="Pending Clip",
+        caption="Pending Clip",
+        platforms=["youtube", "tiktok"],
+        dry_run=False,
+    )
+
+    partial_item = svc.queue.enqueue(
+        clip_id="clip-partial",
+        pipeline_job_id="job_shorts_filter",
+        video_path=str(paths_by_id["clip-partial"]),
+        title="Partial Clip",
+        caption="Partial Clip",
+        platforms=["youtube", "tiktok"],
+        dry_run=False,
+    )
+    svc.queue.mark_partial(
+        partial_item.job_id,
+        external_post_id="zernio:tt_part",
+        error="youtube limit",
+        retryable=True,
+        platform_results={"tiktok": {"status": "published"}, "youtube": {"status": "failed"}},
+    )
+
+    failed_item = svc.queue.enqueue(
+        clip_id="clip-failed",
+        pipeline_job_id="job_shorts_filter",
+        video_path=str(paths_by_id["clip-failed"]),
+        title="Failed Clip",
+        caption="Failed Clip",
+        platforms=["youtube", "tiktok"],
+        dry_run=False,
+    )
+    svc.queue.mark_failed_or_retry(failed_item.job_id, "terminal error", retryable=False)
+
+    proc_item = svc.queue.enqueue(
+        clip_id="clip-processing",
+        pipeline_job_id="job_shorts_filter",
+        video_path=str(paths_by_id["clip-processing"]),
+        title="Processing Clip",
+        caption="Processing Clip",
+        platforms=["youtube", "tiktok"],
+        dry_run=False,
+    )
+    with svc.queue._connection() as conn:
+        conn.execute(
+            "UPDATE publish_queue SET status = 'processing' WHERE job_id = ?",
+            (proc_item.job_id,),
+        )
+        # Insert >500 newer unrelated rows so older published status isn't dropped by list_items(limit=500).
+        conn.executemany(
+            """
+            INSERT INTO publish_queue (
+                job_id, clip_id, video_path, title, caption, tags_json, platforms_json,
+                status, attempts, max_attempts, dry_run, created_at, updated_at
+            ) VALUES (
+                ?, ?, ?, ?, ?, '[]', '[]', 'dry_run', 1, 3, 1,
+                '2099-01-01T00:00:00+00:00', '2099-01-01T00:00:00+00:00'
+            )
+            """,
+            [(f"filler_{i}", f"filler_clip_{i}", "/tmp/f.mp4", "F", "F") for i in range(510)],
+        )
+
+    with TestClient(app) as client:
+        pending_clips = client.get("/api/clips").json()
+        pending_ids = [c["clip_id"] for c in pending_clips]
+        assert pending_ids == [
+            "clip-pending",
+            "clip-partial",
+            "clip-failed",
+            "clip-processing",
+            "clip-unqueued",
+        ]
+        assert "clip-pub" not in pending_ids
+
+        count_resp = client.get("/api/clips/count")
+        assert count_resp.status_code == 200
+        assert count_resp.json() == {"count": 5}
+
+        all_count_resp = client.get("/api/clips/count?include_published=true")
+        assert all_count_resp.status_code == 200
+        assert all_count_resp.json() == {"count": 6}

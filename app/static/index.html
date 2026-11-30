@@ -31,6 +31,10 @@
 
       <nav class="nav-tabs" aria-label="Primary views">
         <a href="/" id="nav-dashboard" class="nav-tab active" data-route="dashboard">Dashboard</a>
+        <a href="/shorts" id="nav-shorts" class="nav-tab" data-route="shorts">
+          Generated Shorts
+          <span id="shorts-nav-badge" class="nav-badge hidden">0</span>
+        </a>
         <a href="/published" id="nav-published" class="nav-tab" data-route="published">
           Published History
           <span id="published-nav-badge" class="nav-badge hidden">0</span>
@@ -175,25 +179,6 @@
         </div>
       </section>
 
-      <section class="panel clips-panel" aria-labelledby="clips-heading">
-        <div class="panel-header">
-          <div>
-            <h2 id="clips-heading">Generated 9:16 Shorts</h2>
-            <p class="panel-subtitle">1080&times;1920 vertical renders with split-screen / face tracking &amp; burned-in word captions.</p>
-          </div>
-          <div class="panel-actions">
-            <span id="clips-count" class="count-badge">0 clips</span>
-            <button id="refresh-clips-btn" type="button" class="btn btn-ghost">Refresh</button>
-          </div>
-        </div>
-
-        <div id="clips-grid" class="clips-grid">
-          <div class="empty-state">
-            No rendered clips yet. Submit a video URL or local path above to generate vertical shorts.
-          </div>
-        </div>
-      </section>
-
       <section class="panel queue-panel" aria-labelledby="queue-heading">
         <div class="panel-header">
           <div>
@@ -237,6 +222,29 @@
               </tr>
             </tbody>
           </table>
+        </div>
+      </section>
+    </main>
+
+    <main id="view-shorts" class="main-grid hidden">
+      <section class="panel clips-panel" aria-labelledby="clips-heading">
+        <div class="panel-header">
+          <div>
+            <h1 id="clips-heading">Generated 9:16 Shorts</h1>
+            <p class="panel-subtitle">1080&times;1920 vertical renders awaiting publication (split-screen / face tracking &amp; burned-in word captions). Already-published clips move automatically to Published History.</p>
+          </div>
+          <div class="panel-actions">
+            <span id="clips-count" class="count-badge">0 pending clips</span>
+            <button id="refresh-clips-btn" type="button" class="btn btn-ghost">Refresh</button>
+          </div>
+        </div>
+
+        <div id="clips-feedback" class="form-feedback" role="status" aria-live="polite"></div>
+
+        <div id="clips-grid" class="clips-grid">
+          <div class="empty-state">
+            No pending 9:16 shorts awaiting publication. Submit a video URL or local path on the Dashboard to generate clips.
+          </div>
         </div>
       </section>
     </main>
