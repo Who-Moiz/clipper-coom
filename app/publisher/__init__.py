@@ -24,6 +24,7 @@ from app.publisher.zernio import (
     format_description_with_hashtags,
     is_quota_error_message,
     is_retryable_status,
+    sanitize_publish_text,
 )
 
 __all__ = [
@@ -47,4 +48,5 @@ __all__ = [
     "is_quota_error_message",
     "is_retryable_status",
     "process_queue_batch",
+    "sanitize_publish_text",
 ]

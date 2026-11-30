@@ -77,6 +77,150 @@ def is_quota_error_message(message: str | None, *, status_code: int | None = Non
     return classify_publish_halt_error(message, status_code=status_code) is not None
 
 
+_SHADOWBAN_TOKEN_SPLIT_RE = re.compile(r"(https?://\S+|#[A-Za-z0-9_]+|@[A-Za-z0-9_.]+)")
+_CENSORED_BRACKET_RE = re.compile(r"\[\s*_+\s*\]")
+_CENSORED_PROFANITY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<!\w)f\*+(s|ing|ed|er)?(?!\w)", re.IGNORECASE), "freak"),
+    (re.compile(r"(?<!\w)s\*+(s|ing|ed|er)?(?!\w)", re.IGNORECASE), "mess"),
+    (re.compile(r"(?<!\w)b\*+(s|es|ing|ed)?(?!\w)", re.IGNORECASE), "jerk"),
+    (re.compile(r"(?<!\w)a\*+(s|es)?(?!\w)", re.IGNORECASE), "jerk"),
+)
+_SHADOWBAN_TRIGGER_REPLACEMENTS: dict[str, str] = {
+    "kill": "defeat",
+    "kills": "defeats",
+    "killed": "defeated",
+    "killing": "defeating",
+    "killer": "hunter",
+    "killers": "hunters",
+    "murder": "takedown",
+    "murders": "takedowns",
+    "murdered": "took out",
+    "murdering": "taking out",
+    "suicide": "last-resort",
+    "suicidal": "reckless",
+    "dead": "down",
+    "death": "defeat",
+    "deaths": "defeats",
+    "die": "fall",
+    "dies": "falls",
+    "died": "fell",
+    "dying": "fading",
+    "shooting": "firing",
+    "shoot": "fire",
+    "shoots": "fires",
+    "shootout": "showdown",
+    "gunfight": "showdown",
+    "gunshot": "blast",
+    "gunshots": "blasts",
+    "gun": "blaster",
+    "guns": "blasters",
+    "weapon": "gear",
+    "weapons": "gear",
+    "bomb": "blast",
+    "bombs": "blasts",
+    "bombed": "blasted",
+    "bombing": "blasting",
+    "terrorist": "villain",
+    "terrorists": "villains",
+    "terrorism": "chaos",
+    "kidnap": "ambush",
+    "kidnaps": "ambushes",
+    "kidnapped": "ambushed",
+    "kidnapping": "ambush",
+    "hijack": "seize",
+    "hijacked": "seized",
+    "hijacking": "seizing",
+    "assault": "clash",
+    "assassin": "hunter",
+    "assassins": "hunters",
+    "rob": "raid",
+    "robs": "raids",
+    "robbed": "raided",
+    "robbing": "raiding",
+    "robbery": "heist",
+    "cocaine": "contraband",
+    "heroin": "contraband",
+    "meth": "contraband",
+    "drug": "contraband",
+    "drugs": "contraband",
+    "overdose": "overload",
+    "scam": "trick",
+    "scams": "tricks",
+    "scammed": "tricked",
+    "scammer": "trickster",
+    "scamming": "tricking",
+    "fraud": "rigged",
+    "blood": "intense",
+    "bloody": "intense",
+    "gore": "chaos",
+    "porn": "wild",
+    "nsfw": "uncut",
+    "nudity": "chaos",
+    "naked": "wild",
+    "fuck": "freak",
+    "fucking": "freaking",
+    "fucked": "messed up",
+    "fucker": "fool",
+    "shit": "mess",
+    "shitting": "messing",
+    "bullshit": "nonsense",
+    "bitch": "jerk",
+    "bitches": "jerks",
+    "asshole": "jerk",
+    "piss": "tick",
+    "pissed": "ticked",
+}
+_SHADOWBAN_WORD_RE = re.compile(
+    r"\b(" + "|".join(sorted((re.escape(k) for k in _SHADOWBAN_TRIGGER_REPLACEMENTS), key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _preserve_word_case(original: str, replacement: str) -> str:
+    if original.isupper() and len(original) > 1:
+        return replacement.upper()
+    if original and original[0].isupper():
+        return replacement[0].upper() + replacement[1:]
+    return replacement
+
+
+def _sanitize_prose_segment(segment: str) -> str:
+    had_bracket_censor = bool(_CENSORED_BRACKET_RE.search(segment))
+    cleaned = _CENSORED_BRACKET_RE.sub("", segment)
+    for pattern, repl in _CENSORED_PROFANITY_PATTERNS:
+        cleaned = pattern.sub(
+            lambda m, r=repl: _preserve_word_case(m.group(0), f"{r}{m.group(1) or ''}"),
+            cleaned,
+        )
+    cleaned = _SHADOWBAN_WORD_RE.sub(
+        lambda m: _preserve_word_case(m.group(0), _SHADOWBAN_TRIGGER_REPLACEMENTS[m.group(0).lower()]),
+        cleaned,
+    )
+    lines = []
+    for line in cleaned.split("\n"):
+        collapsed = re.sub(r"[ \t]{2,}", " ", line)
+        if had_bracket_censor:
+            collapsed = re.sub(r" +([,!?;:]|\.(?!\.))", r"\1", collapsed)
+        lines.append(collapsed.strip(" \t") if "\n" in cleaned else collapsed)
+    return "\n".join(lines)
+
+
+def sanitize_publish_text(text: str) -> str:
+    """Soften common shadowban trigger words and censored placeholders while preserving hashtags, mentions, and URLs."""
+    if not text:
+        return ""
+    parts = _SHADOWBAN_TOKEN_SPLIT_RE.split(text)
+    rebuilt: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            rebuilt.append(part)
+        else:
+            rebuilt.append(_sanitize_prose_segment(part))
+    joined = "".join(rebuilt)
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in joined.split("\n")]
+    return "\n".join(lines).strip()
+
+
 def _sanitize_hashtag(raw: str) -> str | None:
     cleaned = re.sub(r"[^A-Za-z0-9_]", "", raw.lstrip("#").strip())
     if not cleaned:
@@ -90,8 +234,8 @@ def build_post_caption(
     game: str | None = None,
     tags: list[str] | None = None,
 ) -> str:
-    """Build caption appended with deduplicated creator, game, and clip hashtags."""
-    base = caption.strip()
+    """Build sanitized caption appended with deduplicated creator, game, and clip hashtags."""
+    base = sanitize_publish_text(caption.strip())
     existing_lower = set(re.findall(r"#[A-Za-z0-9_]+", base.lower()))
 
     candidates: list[str] = []
@@ -121,8 +265,8 @@ def build_post_caption(
 
 
 def format_description_with_hashtags(item: PublishItem) -> str:
-    """Build publish description including creator credit, game keywords, and hashtags."""
-    base = item.description.strip() or item.caption.strip()
+    """Build sanitized publish description including creator credit, game keywords, and hashtags."""
+    base = sanitize_publish_text(item.description.strip() or item.caption.strip())
     credit_parts: list[str] = []
     if item.creator and item.creator.strip() and item.creator.strip().lower() not in base.lower():
         credit_parts.append(f"Creator: {item.creator.strip()}")
@@ -205,8 +349,8 @@ def _default_timeout(timeout: float | httpx.Timeout | None) -> httpx.Timeout:
 
 def _infer_title(item: PublishItem) -> str:
     if item.title and item.title.strip():
-        return item.title.strip()
-    source_text = item.description.strip() or item.caption.strip()
+        return sanitize_publish_text(item.title.strip())
+    source_text = sanitize_publish_text(item.description.strip() or item.caption.strip())
     for line in source_text.splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
@@ -436,6 +580,12 @@ class ZernioClient:
                 retryable=False,
             )
 
+        clip_duration: float | None = None
+        if item.clip_start is not None and item.clip_end is not None:
+            diff = float(item.clip_end) - float(item.clip_start)
+            if diff > 0:
+                clip_duration = diff
+
         account_map = self._resolve_account_ids(target_platforms)
         public_url = self._upload_media(video_path)
         post_response = self._create_post(
@@ -445,6 +595,7 @@ class ZernioClient:
             public_url=public_url,
             account_map=account_map,
             target_platforms=target_platforms,
+            clip_duration=clip_duration,
         )
 
         post_obj = _extract_post_object(post_response)
@@ -612,6 +763,7 @@ class ZernioClient:
         public_url: str,
         account_map: dict[str, str],
         target_platforms: list[str],
+        clip_duration: float | None = None,
     ) -> Any:
         posts_url = _build_endpoint(self.settings.ZERNIO_API_URL, "/posts")
         platforms_payload: list[dict[str, Any]] = []
@@ -624,6 +776,7 @@ class ZernioClient:
                         "accountId": account_id,
                         "platformSpecificData": {
                             "tiktokSettings": {
+                                "draft": False,
                                 "privacyLevel": "PUBLIC_TO_EVERYONE",
                                 "allowComment": True,
                                 "allowDuet": True,
@@ -653,15 +806,19 @@ class ZernioClient:
                             "title": title[:100],
                             "visibility": "public",
                             "madeForKids": False,
+                            "containsSyntheticMedia": False,
                         },
                     }
                 )
             elif platform == "facebook":
+                fb_data: dict[str, Any] = {}
+                if clip_duration is not None and 3.0 <= clip_duration <= 90.0:
+                    fb_data["contentType"] = "reel"
                 platforms_payload.append(
                     {
                         "platform": "facebook",
                         "accountId": account_id,
-                        "platformSpecificData": {},
+                        "platformSpecificData": fb_data,
                     }
                 )
 
@@ -830,10 +987,12 @@ class ZernioClient:
         self,
         from_date: str | None = None,
         to_date: str | None = None,
-        limit: int = 50,
+        limit: int = 100,
+        *,
+        max_pages: int = 25,
     ) -> dict[str, Any]:
-        """Fetch post-level analytics from GET /v1/analytics."""
-        return self._get_analytics_json(
+        """Fetch all paginated post-level analytics pages from GET /v1/analytics."""
+        first_page = self._get_analytics_json(
             "/analytics",
             params={
                 "fromDate": from_date,
@@ -841,6 +1000,56 @@ class ZernioClient:
                 "limit": limit,
             },
         )
+        if (
+            first_page.get("analytics_unavailable")
+            or first_page.get("syncing")
+            or int(first_page.get("status_code") or 200) >= 400
+            or not isinstance(first_page.get("posts"), list)
+        ):
+            return first_page
+
+        pagination = first_page.get("pagination")
+        total_pages = 1
+        if isinstance(pagination, dict):
+            try:
+                total_pages = max(1, min(max_pages, int(pagination.get("pages") or 1)))
+            except (TypeError, ValueError):
+                total_pages = 1
+
+        if total_pages <= 1:
+            return first_page
+
+        all_posts = list(first_page["posts"])
+        for page_num in range(2, total_pages + 1):
+            next_page = self._get_analytics_json(
+                "/analytics",
+                params={
+                    "fromDate": from_date,
+                    "toDate": to_date,
+                    "limit": limit,
+                    "page": page_num,
+                },
+            )
+            if (
+                next_page.get("analytics_unavailable")
+                or next_page.get("syncing")
+                or int(next_page.get("status_code") or 200) >= 400
+            ):
+                logger.warning(
+                    "Stopping Zernio /analytics pagination on page %s (%s): %s",
+                    page_num,
+                    self.provider_label,
+                    next_page.get("reason") or next_page.get("status_code"),
+                )
+                break
+            page_posts = next_page.get("posts")
+            if not isinstance(page_posts, list) or not page_posts:
+                break
+            all_posts.extend(page_posts)
+
+        merged = dict(first_page)
+        merged["posts"] = all_posts
+        return merged
 
     def get_analytics_dashboard(
         self,

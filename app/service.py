@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 import shutil
 import threading
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from app.config import Settings
@@ -43,6 +45,7 @@ from app.publisher import (
     compute_tomorrow_first_optimal_slot,
     process_queue_batch,
 )
+from app.publisher.optimizer import parse_timestamp_utc
 from app.render import (
     analyze_framing,
     generate_ass_subtitles,
@@ -136,6 +139,98 @@ def _extract_metrics_dict(entry: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _normalize_post_url_aliases(url: str | None) -> list[str]:
+    """Return canonical URL and platform media-ID lookup aliases for cross-endpoint matching."""
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return []
+    aliases: list[str] = [cleaned.lower()]
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return aliases
+
+    host = parsed.netloc.lower()
+    path = parsed.path.rstrip("/")
+    query = parse_qs(parsed.query)
+    if parsed.scheme and host and path and path != "/watch":
+        base_url = f"{parsed.scheme.lower()}://{host}{path}"
+        if base_url not in aliases:
+            aliases.append(base_url)
+
+    if "facebook.com" in host or "fb.watch" in host:
+        for vid in query.get("v", []):
+            if vid.strip().isdigit():
+                aliases.append(f"fb_vid:{vid.strip()}")
+        fb_match = re.search(r"/(?:reel|videos)/(\d+)", path)
+        if fb_match:
+            aliases.append(f"fb_vid:{fb_match.group(1)}")
+    elif "youtube.com" in host or "youtu.be" in host:
+        yt_id = ""
+        if "youtu.be" in host:
+            yt_id = path.lstrip("/").split("/", 1)[0]
+        elif query.get("v"):
+            yt_id = query["v"][0].strip()
+        else:
+            yt_match = re.search(r"/(?:shorts|live|embed)/([A-Za-z0-9_-]{6,})", path)
+            if yt_match:
+                yt_id = yt_match.group(1)
+        if yt_id:
+            aliases.append(f"yt_vid:{yt_id}")
+    elif "tiktok.com" in host:
+        tt_match = re.search(r"/video/(\d+)", path)
+        if tt_match:
+            aliases.append(f"tt_vid:{tt_match.group(1)}")
+    elif "instagram.com" in host:
+        ig_match = re.search(r"/(?:reel|p|tv)/([A-Za-z0-9_-]+)", path)
+        if ig_match:
+            aliases.append(f"ig_code:{ig_match.group(1)}")
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for alias in aliases:
+        if alias and alias not in seen:
+            seen.add(alias)
+            deduped.append(alias)
+    return deduped
+
+
+def _extract_title_and_raw_content(post: dict[str, Any]) -> tuple[str, str]:
+    raw_title = str(post.get("title") or "").strip()
+    raw_content = str(post.get("content") or "").strip()
+    if raw_title:
+        return raw_title[:100], raw_title
+    if raw_content:
+        for line in raw_content.splitlines():
+            stripped = line.strip()
+            if stripped:
+                return stripped[:100], raw_content
+    return "", raw_content
+
+
+def _normalize_analytics_title(text: str | None) -> str:
+    collapsed = re.sub(r"\s+", " ", str(text or "")).strip().lower()
+    if not collapsed:
+        return ""
+    return re.sub(r"(?:\s+#[a-z0-9_]+)+\s*$", "", collapsed).strip()
+
+
+def _title_prefix_matches(shorter_norm: str, longer_norm: str) -> bool:
+    if len(shorter_norm) < 12 or not longer_norm.startswith(shorter_norm):
+        return False
+    if len(longer_norm) == len(shorter_norm):
+        return True
+    return longer_norm[len(shorter_norm)] in (" ", "-", ":", "|", ".", ",", "!", "?", "#")
+
+
+def _timestamps_within_window(ts_a: str | None, ts_b: str | None, *, max_hours: float = 48.0) -> bool:
+    dt_a = parse_timestamp_utc(ts_a)
+    dt_b = parse_timestamp_utc(ts_b)
+    if dt_a is None or dt_b is None:
+        return True
+    return abs((dt_a - dt_b).total_seconds()) <= max_hours * 3600.0
+
+
 def _extract_zernio_analytics_rows(
     analytics_payload: dict[str, Any],
     dashboard_payload: dict[str, Any],
@@ -152,16 +247,26 @@ def _extract_zernio_analytics_rows(
     seen_keys: set[tuple[str, str]] = set()
     allowed_set = set(allowed_platforms)
 
+    def _register_if_new(plat: str, aliases: list[str]) -> bool:
+        clean_aliases = [a for a in aliases if a]
+        if not clean_aliases:
+            clean_aliases = [""]
+        if any((plat, alias) in seen_keys for alias in clean_aliases):
+            return False
+        for alias in clean_aliases:
+            seen_keys.add((plat, alias))
+        return True
+
     for candidate_list in raw_lists:
         if not isinstance(candidate_list, list):
             continue
         for post in candidate_list:
             if not isinstance(post, dict):
                 continue
-            parent_id = str(post.get("_id") or post.get("id") or post.get("postId") or "").strip()
-            parent_title = str(post.get("title") or post.get("content") or "").strip().splitlines()[0][:100] if (
-                post.get("title") or post.get("content")
-            ) else ""
+            analytics_id = str(post.get("_id") or post.get("id") or post.get("postId") or "").strip()
+            late_post_id = str(post.get("latePostId") or post.get("originalPostId") or "").strip()
+            parent_id = late_post_id or analytics_id
+            parent_title, raw_content = _extract_title_and_raw_content(post)
             published_at = str(post.get("publishedAt") or post.get("createdAt") or "").strip() or None
 
             sub_platforms = post.get("platforms")
@@ -175,11 +280,15 @@ def _extract_zernio_analytics_rows(
                     plat_post_id = str(
                         p_entry.get("platformPostId") or p_entry.get("id") or p_entry.get("_id") or ""
                     ).strip()
-                    plat_url = str(p_entry.get("platformPostUrl") or "").strip() or None
-                    dedup_key = (plat, plat_post_id or parent_id or plat_url or "")
-                    if dedup_key in seen_keys:
+                    plat_url = str(p_entry.get("platformPostUrl") or post.get("platformPostUrl") or "").strip() or None
+                    aliases = [
+                        plat_post_id,
+                        analytics_id,
+                        parent_id,
+                        *_normalize_post_url_aliases(plat_url),
+                    ]
+                    if not _register_if_new(plat, aliases):
                         continue
-                    seen_keys.add(dedup_key)
                     metrics = _extract_metrics_dict(p_entry)
                     if sum(metrics.values()) == 0 and (
                         isinstance(post.get("analytics"), dict) or isinstance(post.get("metrics"), dict)
@@ -189,9 +298,12 @@ def _extract_zernio_analytics_rows(
                         {
                             "platform": plat,
                             "post_id": parent_id,
+                            "late_post_id": late_post_id,
+                            "analytics_id": analytics_id,
                             "platform_post_id": plat_post_id,
                             "platform_post_url": plat_url,
                             "title": parent_title,
+                            "_raw_content": raw_content,
                             "published_at": str(p_entry.get("publishedAt") or published_at or "").strip() or None,
                             **metrics,
                         }
@@ -202,17 +314,24 @@ def _extract_zernio_analytics_rows(
                     continue
                 plat_post_id = str(post.get("platformPostId") or "").strip()
                 plat_url = str(post.get("platformPostUrl") or "").strip() or None
-                dedup_key = (plat, plat_post_id or parent_id or plat_url or "")
-                if dedup_key in seen_keys:
+                aliases = [
+                    plat_post_id,
+                    analytics_id,
+                    parent_id,
+                    *_normalize_post_url_aliases(plat_url),
+                ]
+                if not _register_if_new(plat, aliases):
                     continue
-                seen_keys.add(dedup_key)
                 extracted.append(
                     {
                         "platform": plat,
                         "post_id": parent_id,
+                        "late_post_id": late_post_id,
+                        "analytics_id": analytics_id,
                         "platform_post_id": plat_post_id,
                         "platform_post_url": plat_url,
                         "title": parent_title,
+                        "_raw_content": raw_content,
                         "published_at": published_at,
                         **_extract_metrics_dict(post),
                     }
@@ -1271,8 +1390,14 @@ class PipelineService:
                 plat_name = str(plat).strip().lower()
                 for key_field in ("post_id", "platform_post_id", "platform_post_url"):
                     val = str(info.get(key_field) or "").strip()
-                    if val:
-                        lookup.setdefault((plat_name, val), item)
+                    if not val:
+                        continue
+                    lookup.setdefault((plat_name, val), item)
+                    if key_field == "platform_post_url":
+                        for alias in _normalize_post_url_aliases(val):
+                            lookup.setdefault((plat_name, alias), item)
+                    elif key_field == "platform_post_id" and plat_name == "facebook" and val.isdigit():
+                        lookup.setdefault((plat_name, f"fb_vid:{val}"), item)
 
             # Parse comma-separated external_post_id labels like "zernio_2:id2, zernio:id1"
             if item.external_post_id:
@@ -1348,10 +1473,10 @@ class PipelineService:
         to_date = current_now.strftime("%Y-%m-%d")
 
         with MultiPlatformPublisher(settings=self.settings) as publisher:
-            pri_analytics = publisher.zernio_client.get_analytics(from_date=from_date, to_date=to_date, limit=50)
+            pri_analytics = publisher.zernio_client.get_analytics(from_date=from_date, to_date=to_date, limit=100)
             pri_dashboard = publisher.zernio_client.get_analytics_dashboard(from_date=from_date, to_date=to_date)
             sec_analytics = publisher.zernio_secondary_client.get_analytics(
-                from_date=from_date, to_date=to_date, limit=50
+                from_date=from_date, to_date=to_date, limit=100
             )
             sec_dashboard = publisher.zernio_secondary_client.get_analytics_dashboard(
                 from_date=from_date, to_date=to_date
@@ -1377,15 +1502,51 @@ class PipelineService:
 
         post_lookup, published_items = self._build_sqlite_post_lookup()
         video_buckets: dict[str, dict[str, Any]] = {}
+        bucket_meta: dict[str, dict[str, Any]] = {}
+
+        def _find_unmatched_title_bucket(
+            plat: str,
+            row_title_norm: str,
+            row_content_norm: str,
+            row_published_at: str | None,
+        ) -> str | None:
+            if not row_title_norm and not row_content_norm:
+                return None
+            for cand_key, cand_bucket in video_buckets.items():
+                if cand_bucket.get("matched_sqlite") or plat in cand_bucket["platforms"]:
+                    continue
+                meta = bucket_meta[cand_key]
+                if not _timestamps_within_window(row_published_at, meta.get("published_at"), max_hours=48.0):
+                    continue
+                cand_title_norm = meta["norm_title"]
+                cand_content_norm = meta["raw_content_norm"]
+                if len(row_title_norm) >= 8 and row_title_norm == cand_title_norm:
+                    return cand_key
+                if cand_title_norm and _title_prefix_matches(cand_title_norm, row_content_norm):
+                    return cand_key
+                if row_title_norm and _title_prefix_matches(row_title_norm, cand_content_norm):
+                    return cand_key
+            return None
 
         def _ingest_rows(rows: list[dict[str, Any]]) -> None:
             for row in rows:
                 plat = row["platform"]
                 matched: PublishItem | None = None
-                for id_val in (row["platform_post_id"], row["post_id"], row.get("platform_post_url") or ""):
+                lookup_candidates = [
+                    row.get("platform_post_id") or "",
+                    row.get("post_id") or "",
+                    row.get("late_post_id") or "",
+                    row.get("analytics_id") or "",
+                    *_normalize_post_url_aliases(row.get("platform_post_url")),
+                ]
+                for id_val in lookup_candidates:
                     if id_val and (plat, id_val) in post_lookup:
                         matched = post_lookup[(plat, id_val)]
                         break
+
+                row_title = str(row.get("title") or "").strip()
+                row_title_norm = _normalize_analytics_title(row_title)
+                row_content_norm = _normalize_analytics_title(row.get("_raw_content") or row_title)
 
                 if matched is not None:
                     v_key = f"clip:{matched.clip_id}"
@@ -1396,9 +1557,20 @@ class PipelineService:
                     clip_id: str | None = matched.clip_id
                     is_matched = True
                 else:
-                    fallback_key = row["post_id"] or row["platform_post_id"] or row.get("title") or plat
-                    v_key = f"post:{fallback_key}"
-                    title = row.get("title") or f"{plat.title()} Post {fallback_key[:8]}"
+                    fallback_key = row["post_id"] or row["platform_post_id"] or row_title or plat
+                    default_key = f"post:{fallback_key}"
+                    existing_default = video_buckets.get(default_key)
+                    if existing_default is not None and plat not in existing_default["platforms"]:
+                        v_key = default_key
+                    else:
+                        merged_key = _find_unmatched_title_bucket(
+                            plat,
+                            row_title_norm,
+                            row_content_norm,
+                            row.get("published_at"),
+                        )
+                        v_key = merged_key or default_key
+                    title = row_title or f"{plat.title()} Post {fallback_key[:8]}"
                     creator = None
                     game = None
                     published_at = row.get("published_at")
@@ -1418,8 +1590,27 @@ class PipelineService:
                         "platforms": {},
                     },
                 )
+                meta = bucket_meta.setdefault(
+                    v_key,
+                    {
+                        "norm_title": row_title_norm,
+                        "raw_content_norm": row_content_norm,
+                        "published_at": published_at,
+                    },
+                )
+                if (
+                    not is_matched
+                    and row_title
+                    and row_title_norm
+                    and meta["norm_title"]
+                    and len(row_title_norm) < len(meta["norm_title"])
+                    and _title_prefix_matches(row_title_norm, meta["raw_content_norm"])
+                ):
+                    bucket["title"] = row_title
+                    meta["norm_title"] = row_title_norm
                 if not bucket["published_at"] and row.get("published_at"):
                     bucket["published_at"] = row.get("published_at")
+                    meta["published_at"] = row.get("published_at")
                 if plat not in bucket["platforms"]:
                     bucket["platforms"][plat] = {
                         "views": row["views"],

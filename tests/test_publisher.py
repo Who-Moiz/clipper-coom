@@ -252,6 +252,125 @@ def test_build_post_caption_deduplicates_hashtags() -> None:
     assert caption.lower().count("#tenz") == 1
 
 
+def test_sanitize_publish_text_softens_triggers_and_preserves_hashtags(tmp_path: Path) -> None:
+    from app.publisher import sanitize_publish_text
+
+    raw = "THEY'RE SHOOTING FOR REAL! [ __ ] This Robbery & Cocaine Scam f***s #KillStreak #DeadByDaylight @Creator_1 https://example.com/kill"
+    sanitized = sanitize_publish_text(raw)
+    assert "FIRING" in sanitized
+    assert "Heist" in sanitized
+    assert "Contraband" in sanitized
+    assert "Trick" in sanitized
+    assert "[ __ ]" not in sanitized
+    assert "shooting" not in sanitized.lower()
+    assert "robbery" not in sanitized.lower()
+    assert "cocaine" not in sanitized.lower()
+    assert "scam" not in sanitized.lower()
+    assert "#KillStreak" in sanitized
+    assert "#DeadByDaylight" in sanitized
+    assert "@Creator_1" in sanitized
+    assert "https://example.com/kill" in sanitized
+
+    video = _create_dummy_video(tmp_path / "sanitized.mp4")
+    queue = PublishQueue(tmp_path / "sanitized.db")
+    item = queue.enqueue(
+        clip_id="clip-sanitized",
+        video_path=str(video),
+        title="Speed Robs Bank During Gunfight & Murder Plot",
+        description="That [ __ ] was crazy! Dying after shooting in the shootout #KillSwitch #GTA6",
+        caption="Speed Robs Bank",
+        creator="IShowSpeed",
+        game="GTA 6",
+        tags=["GTA6"],
+        platforms=["tiktok", "youtube"],
+        dry_run=True,
+    )
+    client = ZernioClient(settings=Settings(_env_file=None, DRY_RUN=True))
+    res = client.publish(item)
+    formatted = str(res["formatted_caption"])
+    assert "Raids Bank" in formatted
+    assert "Showdown" in formatted
+    assert "Takedown" in formatted
+    assert "[ __ ]" not in formatted
+    assert "Fading after firing in the showdown" in formatted
+    assert "#KillSwitch" in formatted
+    assert "#GTA6" in formatted
+
+
+def test_zernio_create_post_visibility_and_reel_flags(tmp_path: Path) -> None:
+    video = _create_dummy_video(tmp_path / "flags.mp4", content=b"flag-bytes")
+    queue = PublishQueue(tmp_path / "flags.db")
+    short_item = queue.enqueue(
+        clip_id="clip-short-45s",
+        clip_start=10.0,
+        clip_end=55.0,
+        video_path=str(video),
+        title="Short 45s Clip",
+        description="Clean highlight",
+        caption="Short 45s Clip",
+        tags=["gaming"],
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+    long_item = queue.enqueue(
+        clip_id="clip-long-105s",
+        clip_start=100.0,
+        clip_end=205.0,
+        video_path=str(video),
+        title="Long 105s Clip",
+        description="Extended highlight",
+        caption="Long 105s Clip",
+        tags=["gaming"],
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+
+    post_bodies: list[dict[str, object]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and str(request.url).endswith("/media/presign"):
+            return httpx.Response(
+                200,
+                json={"uploadUrl": "https://r2.test/up", "publicUrl": "https://cdn.zernio.com/v.mp4"},
+            )
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if request.method == "POST" and str(request.url).endswith("/posts"):
+            post_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(201, json={"post": {"_id": f"p_{len(post_bodies)}", "platforms": []}})
+        return httpx.Response(404)
+
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        ZERNIO_API_KEY="z_key",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        ZERNIO_TIKTOK_ID="acc_tt",
+        ZERNIO_INSTAGRAM_ID="acc_ig",
+        ZERNIO_YOUTUBE_ID="acc_yt",
+        ZERNIO_FACEBOOK_ID="acc_fb",
+    )
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = ZernioClient(settings=settings, client=http_client)
+        client.publish(short_item)
+        client.publish(long_item)
+
+    assert len(post_bodies) == 2
+    short_plats = {p["platform"]: p["platformSpecificData"] for p in post_bodies[0]["platforms"]}  # type: ignore[index]
+    assert short_plats["tiktok"]["tiktokSettings"]["draft"] is False
+    assert short_plats["tiktok"]["tiktokSettings"]["privacyLevel"] == "PUBLIC_TO_EVERYONE"
+    assert short_plats["tiktok"]["tiktokSettings"]["contentPreviewConfirmed"] is True
+    assert short_plats["tiktok"]["tiktokSettings"]["expressConsentGiven"] is True
+    assert short_plats["instagram"] == {"shareToFeed": True}
+    assert short_plats["youtube"]["visibility"] == "public"
+    assert short_plats["youtube"]["madeForKids"] is False
+    assert short_plats["youtube"]["containsSyntheticMedia"] is False
+    assert short_plats["facebook"] == {"contentType": "reel"}
+
+    long_plats = {p["platform"]: p["platformSpecificData"] for p in post_bodies[1]["platforms"]}  # type: ignore[index]
+    assert long_plats["facebook"] == {}
+
+
 @pytest.mark.parametrize(
     ("status_code", "expected_status", "expected_retryable"),
     [
@@ -1449,6 +1568,51 @@ def test_zernio_client_analytics_402_429_202_and_success() -> None:
     no_key_client = ZernioClient(settings=Settings(_env_file=None, ZERNIO_API_KEY=""))
     missing = no_key_client.get_analytics()
     assert missing["analytics_unavailable"] is True
+
+
+def test_zernio_client_analytics_pagination_and_partial_stop() -> None:
+    calls: list[tuple[str | None, str | None]] = []
+
+    def _paginated_handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page") or "1"
+        mode = request.url.params.get("fromDate")
+        calls.append((mode, page))
+        if mode == "partial-429" and page == "2":
+            return httpx.Response(429, json={"error": "Rate limit"})
+        if page == "1":
+            return httpx.Response(
+                200,
+                json={
+                    "posts": [{"_id": "p1", "platform": "instagram"}, {"_id": "p2", "platform": "tiktok"}],
+                    "pagination": {"page": 1, "limit": 2, "total": 5, "pages": 3},
+                },
+            )
+        if page == "2":
+            return httpx.Response(
+                200,
+                json={
+                    "posts": [{"_id": "p3", "platform": "instagram"}, {"_id": "p4", "platform": "tiktok"}],
+                    "pagination": {"page": 2, "limit": 2, "total": 5, "pages": 3},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "posts": [{"_id": "p5", "platform": "instagram"}],
+                "pagination": {"page": 3, "limit": 2, "total": 5, "pages": 3},
+            },
+        )
+
+    settings = Settings(_env_file=None, ZERNIO_API_KEY="z_pag_key", ZERNIO_API_URL="https://zernio.com/api/v1")
+    with httpx.Client(transport=httpx.MockTransport(_paginated_handler)) as http_client:
+        client = ZernioClient(settings=settings, client=http_client)
+        res_all = client.get_analytics(from_date="2026-11-01", to_date="2026-11-30", limit=2)
+        assert res_all["analytics_unavailable"] is False
+        assert [p["_id"] for p in res_all["posts"]] == ["p1", "p2", "p3", "p4", "p5"]
+
+        res_partial = client.get_analytics(from_date="partial-429", to_date="2026-11-30", limit=2)
+        assert res_partial["analytics_unavailable"] is False
+        assert [p["_id"] for p in res_partial["posts"]] == ["p1", "p2"]
 
 
 def test_default_daily_cap_14_stops_publishing_keeps_pending_and_schedules_tomorrow(

@@ -988,6 +988,256 @@ def test_dual_zernio_analytics_aggregation_cache_and_402_partial(tmp_path: Path,
         assert d3["totals"]["views"] == 3000
 
 
+def test_analytics_merges_latepostid_fb_urls_pagination_and_unmatched_tiktok_titles(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import httpx
+
+    from app.publisher import MultiPlatformPublisher, ZernioClient
+
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "DRY_RUN": False,
+            "ZERNIO_API_KEY": "z_primary_key",
+            "ZERNIO_API_KEY_2": "z_secondary_key",
+            "ZERNIO_API_URL": "https://zernio.com/api/v1",
+        }
+    )
+    app = create_app(settings)
+    svc = app.state.service
+
+    # Real production pattern: POST /v1/posts returns latePostId in post_id while platform_post_id is None
+    # for async platforms and watch/?v= for Facebook vs /reel/<id>/ in /v1/analytics.
+    pub_item = svc.queue.enqueue(
+        clip_id="clip-gta-merge",
+        video_path=str(settings.OUTPUT_DIR / "gta_merge.mp4"),
+        title="Speed Gets Called Out By Chat",
+        caption="Speed Gets Called Out By Chat",
+        creator="IShowSpeed",
+        game="GTA 6",
+        platforms=["youtube", "facebook", "tiktok", "instagram"],
+        dry_run=False,
+    )
+    svc.queue.mark_succeeded(
+        pub_item.job_id,
+        external_post_id="zernio_2:late_sec_1, zernio:late_pri_1",
+        dry_run=False,
+        platform_results={
+            "youtube": {"provider": "zernio_2", "status": "published", "post_id": "late_sec_1"},
+            "facebook": {
+                "provider": "zernio_2",
+                "status": "published",
+                "post_id": "late_sec_1",
+                "platform_post_id": "1151742",
+                "platform_post_url": "https://www.facebook.com/watch/?v=1151742",
+            },
+            "tiktok": {"provider": "zernio", "status": "published", "post_id": "late_pri_1"},
+            "instagram": {"provider": "zernio", "status": "published", "post_id": "late_pri_1"},
+        },
+    )
+
+    def _pri_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/analytics/dashboard"):
+            return httpx.Response(
+                200,
+                json={
+                    "totals": {"views": 180, "likes": 12, "comments": 1, "shares": 0},
+                    "recentPosts": [
+                        {"postId": "ana_ig_1", "platform": "instagram", "metrics": {"views": 50, "likes": 4}},
+                        {"postId": "ana_tt_1", "platform": "tiktok", "metrics": {"views": 30, "likes": 2}},
+                    ],
+                },
+            )
+        page = request.url.params.get("page") or "1"
+        if page == "1":
+            return httpx.Response(
+                200,
+                json={
+                    "posts": [
+                        {
+                            "_id": "ana_ig_1",
+                            "latePostId": "late_pri_1",
+                            "platform": "instagram",
+                            "content": "Speed Gets Called Out By Chat\n\nFull caption here",
+                            "publishedAt": "2026-11-30T18:24:49.000Z",
+                            "platforms": [
+                                {
+                                    "platform": "instagram",
+                                    "platformPostId": "ig_999",
+                                    "platformPostUrl": "https://www.instagram.com/reel/DgYCojkhsYy/",
+                                    "analytics": {"views": 50, "likes": 4, "comments": 0, "shares": 0},
+                                }
+                            ],
+                        },
+                        {
+                            "_id": "ana_tt_1",
+                            "latePostId": "late_pri_1",
+                            "platform": "tiktok",
+                            "content": "Speed Gets Called Out By Chat Full caption here #GTA6",
+                            "publishedAt": "2026-11-30T18:24:03.000Z",
+                            "platforms": [
+                                {
+                                    "platform": "tiktok",
+                                    "platformPostId": "tt_999",
+                                    "platformPostUrl": "https://www.tiktok.com/@user/video/7714",
+                                    "analytics": {"views": 30, "likes": 2, "comments": 0, "shares": 0},
+                                }
+                            ],
+                        },
+                    ],
+                    "pagination": {"page": 1, "limit": 100, "total": 4, "pages": 2},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "posts": [
+                    {
+                        "_id": "ana_old_ig",
+                        "latePostId": "late_old_1",
+                        "platform": "instagram",
+                        "content": "Awesome Flattened Title Here\n\nWait for the ending",
+                        "publishedAt": "2026-11-15T00:38:00.000Z",
+                        "platforms": [
+                            {
+                                "platform": "instagram",
+                                "platformPostId": "ig_old",
+                                "analytics": {"views": 60, "likes": 4, "comments": 1, "shares": 0},
+                            }
+                        ],
+                    },
+                    {
+                        "_id": "ana_old_tt",
+                        "latePostId": None,
+                        "platform": "tiktok",
+                        "content": "Awesome Flattened Title Here Wait for the ending #gaming",
+                        "publishedAt": "2026-11-15T00:40:00.000Z",
+                        "platforms": [
+                            {
+                                "platform": "tiktok",
+                                "platformPostId": "tt_old",
+                                "analytics": {"views": 40, "likes": 2, "comments": 0, "shares": 0},
+                            }
+                        ],
+                    },
+                ],
+                "pagination": {"page": 2, "limit": 100, "total": 4, "pages": 2},
+            },
+        )
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/analytics/dashboard"):
+            return httpx.Response(
+                200,
+                json={
+                    "totals": {"views": 250, "likes": 10, "comments": 2, "shares": 1},
+                    "topPosts": [
+                        {"postId": "ana_fb_1", "platform": "facebook", "metrics": {"views": 210, "likes": 8}},
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "posts": [
+                    {
+                        "_id": "ana_yt_1",
+                        "latePostId": "late_sec_1",
+                        "platform": "youtube",
+                        "content": "Speed Gets Called Out By Chat\n\nFull caption here",
+                        "publishedAt": "2026-11-30T18:24:08.000Z",
+                        "platforms": [
+                            {
+                                "platform": "youtube",
+                                "platformPostId": "UOtJoteKj4U",
+                                "platformPostUrl": "https://www.youtube.com/watch?v=UOtJoteKj4U",
+                                "analytics": {"views": 40, "likes": 2, "comments": 1, "shares": 0},
+                            }
+                        ],
+                    },
+                    {
+                        "_id": "ana_yt_2",
+                        "latePostId": "late_sec_unrelated",
+                        "platform": "youtube",
+                        "content": "Different YouTube Short\n\nDetails",
+                        "publishedAt": "2026-11-29T10:00:00.000Z",
+                        "platforms": [
+                            {
+                                "platform": "youtube",
+                                "platformPostId": "XYZ987abc",
+                                "platformPostUrl": "https://www.youtube.com/watch?v=XYZ987abc",
+                                "analytics": {"views": 15, "likes": 1, "comments": 0, "shares": 0},
+                            }
+                        ],
+                    },
+                    {
+                        "_id": "ana_fb_1",
+                        "latePostId": "late_sec_1",
+                        "platform": "facebook",
+                        "content": "Speed Gets Called Out By Chat\n\nFull caption here",
+                        "publishedAt": "2026-11-30T18:23:44.000Z",
+                        "platforms": [
+                            {
+                                "platform": "facebook",
+                                "platformPostId": "page123_post456",
+                                "platformPostUrl": "https://www.facebook.com/reel/1151742/",
+                                "analytics": {"views": 210, "likes": 8, "comments": 1, "shares": 1},
+                            }
+                        ],
+                    },
+                ],
+                "pagination": {"page": 1, "limit": 100, "total": 3, "pages": 1},
+            },
+        )
+
+    def _make_pub(*a, **kw):
+        return MultiPlatformPublisher(
+            settings=settings,
+            zernio_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_pri_handler)),
+                api_key=settings.ZERNIO_API_KEY,
+                provider_label="zernio",
+            ),
+            zernio_secondary_client=ZernioClient(
+                settings=settings,
+                client=httpx.Client(transport=httpx.MockTransport(_sec_handler)),
+                api_key=settings.ZERNIO_API_KEY_2,
+                provider_label="zernio_2",
+            ),
+        )
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+
+    with TestClient(app) as client:
+        resp = client.get("/api/analytics?days=30&refresh=true")
+        assert resp.status_code == 200
+        data = resp.json()
+
+    assert data["platforms"]["youtube"]["posts_count"] == 2
+    assert data["platforms"]["youtube"]["views"] == 55
+    assert data["platforms"]["facebook"]["posts_count"] == 1
+    assert data["platforms"]["facebook"]["views"] == 210
+    assert data["platforms"]["tiktok"]["posts_count"] == 2
+    assert data["platforms"]["tiktok"]["views"] == 70
+    assert data["platforms"]["instagram"]["posts_count"] == 2
+    assert data["platforms"]["instagram"]["views"] == 110
+
+    videos = data["videos"]
+    assert len(videos) == 3
+    matched_row = next(v for v in videos if v["clip_id"] == "clip-gta-merge")
+    assert matched_row["matched_sqlite"] is True
+    assert set(matched_row["platforms"].keys()) == {"youtube", "facebook", "tiktok", "instagram"}
+    assert matched_row["totals"]["views"] == 330
+
+    unmatched_merged = next(v for v in videos if "Awesome Flattened Title Here" in v["title"])
+    assert unmatched_merged["matched_sqlite"] is False
+    assert unmatched_merged["title"] == "Awesome Flattened Title Here"
+    assert set(unmatched_merged["platforms"].keys()) == {"instagram", "tiktok"}
+    assert unmatched_merged["totals"]["views"] == 100
+
+
 def test_immediate_per_clip_enqueue_and_scheduler_trigger_without_step5_duplicates(
     tmp_path: Path,
     monkeypatch,
