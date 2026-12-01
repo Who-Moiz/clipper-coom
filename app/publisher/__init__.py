@@ -8,7 +8,7 @@ from app.publisher.optimizer import (
     compute_tomorrow_first_optimal_slot,
     find_next_optimal_slot,
 )
-from app.publisher.queue import PublishQueue, clips_overlap
+from app.publisher.queue import PublishQueue, PublishRetryConflictError, clips_overlap
 from app.publisher.router import (
     DEFAULT_PUBLISH_PLATFORMS,
     PRIMARY_ZERNIO_PLATFORMS,
@@ -33,6 +33,7 @@ __all__ = [
     "MultiPlatformPublisher",
     "PRIMARY_ZERNIO_PLATFORMS",
     "PublishQueue",
+    "PublishRetryConflictError",
     "SECONDARY_ZERNIO_PLATFORMS",
     "ZernioClient",
     "ZernioPublishError",

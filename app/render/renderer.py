@@ -494,6 +494,9 @@ def render_vertical_clip(
             filter_args = ["-filter_complex", filter_complex]
 
         for enc_name, enc_flags in encoder_candidates:
+            part_path = out_path.with_name(
+                f".{out_path.stem}.{uuid4().hex[:8]}.part{out_path.suffix or '.mp4'}"
+            )
             cmd = [ffmpeg_bin, "-y", "-hide_banner", "-i", str(in_path)]
             if not has_audio:
                 cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
@@ -518,17 +521,22 @@ def render_vertical_clip(
                     "-shortest",
                     "-movflags",
                     "+faststart",
-                    str(out_path),
+                    str(part_path),
                 ]
             )
 
-            proc = _run_subprocess_safe(cmd, timeout=300)
-            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
-                encoder_used = enc_name
-                break
+            try:
+                proc = _run_subprocess_safe(cmd, timeout=300)
+                if proc.returncode == 0 and part_path.is_file() and part_path.stat().st_size > 0:
+                    part_path.replace(out_path)
+                    encoder_used = enc_name
+                    break
 
-            last_error = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            logger.warning("Render attempt with %s failed; %s", enc_name, last_error[-400:])
+                last_error = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+                logger.warning("Render attempt with %s failed; %s", enc_name, last_error[-400:])
+            finally:
+                if encoder_used != enc_name:
+                    part_path.unlink(missing_ok=True)
 
     if not encoder_used:
         raise RuntimeError(f"FFmpeg render failed for {in_path}: {last_error[-800:]}")

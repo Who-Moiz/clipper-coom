@@ -528,7 +528,7 @@ def test_render_uses_filter_complex_script_and_bounds_windows_paths(
     out_path = tmp_path / "script_render.mp4"
 
     def spy_run(cmd, *args, **kwargs):  # type: ignore[no-untyped-def]
-        if isinstance(cmd, list) and str(out_path) in cmd:
+        if isinstance(cmd, list) and cmd and f".{out_path.stem}." in Path(cmd[-1]).name:
             for flag in ("-/filter_complex", "-filter_complex_script"):
                 if flag in cmd:
                     recorded_cmds.append(list(cmd))
@@ -563,4 +563,45 @@ def test_render_uses_filter_complex_script_and_bounds_windows_paths(
         assert Path(pf).is_file()
         assert len(Path(pf).parent.name) <= 48
         assert len(Path(pf).name) <= 56
+
+
+def test_render_atomic_part_file_cleans_up_on_failure_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    full_video = _create_full_screen_fixture(tmp_path, duration=1.5)
+    decisions = [
+        FramingDecision(
+            start=0.0,
+            end=1.5,
+            mode="full_screen",
+            face_box=FramingBox(x=440, y=160, width=400, height=400),
+        )
+    ]
+    out_path = tmp_path / "atomic_fail_out.mp4"
+    monkeypatch.setattr("app.render.renderer.probe_qsv_support", lambda ffmpeg_bin="ffmpeg": False)
+
+    from app.render import renderer as renderer_mod
+
+    real_safe = renderer_mod._run_subprocess_safe
+    seen_part_paths: list[Path] = []
+
+    def failing_run(cmd, *, timeout=300):  # type: ignore[no-untyped-def]
+        if not (isinstance(cmd, list) and "-map" in cmd):
+            return real_safe(cmd, timeout=timeout)
+        part_target = Path(cmd[-1])
+        seen_part_paths.append(part_target)
+        # Simulate FFmpeg writing partial garbage bytes before crashing / timing out
+        part_target.write_bytes(b"corrupt-partial-mp4-bytes")
+        return subprocess.CompletedProcess(cmd, 3221225786, stdout="", stderr="Simulated crash mid-encode")
+
+    monkeypatch.setattr("app.render.renderer._run_subprocess_safe", failing_run)
+
+    with pytest.raises(RuntimeError, match="FFmpeg render failed"):
+        render_vertical_clip(full_video, out_path, decisions, prefer_qsv=False, extract_previews=False)
+
+    assert len(seen_part_paths) == 1
+    assert not seen_part_paths[0].exists()
+    assert not out_path.exists()
+    assert list(tmp_path.glob("*.part*")) == []
 

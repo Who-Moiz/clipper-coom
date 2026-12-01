@@ -142,7 +142,7 @@ function formatCountdown(isoStr) {
   return `in ${secs}s`;
 }
 
-async function apiJson(url, options = {}) {
+async function _fetchJsonResponse(url, options = {}) {
   const response = await fetch(url, options);
   const text = await response.text();
   let data = null;
@@ -157,6 +157,11 @@ async function apiJson(url, options = {}) {
     const message = data && data.detail ? data.detail : `HTTP ${response.status}`;
     throw new Error(message);
   }
+  return { data, response };
+}
+
+async function apiJson(url, options = {}) {
+  const { data } = await _fetchJsonResponse(url, options);
   return data;
 }
 
@@ -270,20 +275,20 @@ function renderPublisherState() {
       : maxPerDay;
   const pubToday = pState && Number.isFinite(pState.published_today) ? Number(pState.published_today) : 0;
   const capReached = Boolean(pState && pState.daily_cap_reached);
-  const overrideDate = pState && pState.daily_cap_override_date ? String(pState.daily_cap_override_date) : "";
-  const nowDt = new Date();
-  const localToday = `${nowDt.getFullYear()}-${String(nowDt.getMonth() + 1).padStart(2, "0")}-${String(nowDt.getDate()).padStart(2, "0")}`;
-  const overrideActiveToday = Boolean(overrideDate && overrideDate === localToday);
-  const capDenominator = effCap === 0 ? "Unlimited" : String(effCap);
   const isThrottled = maxPerDay > 0 && effCap > 0 && effCap < maxPerDay;
+  const bonusToday =
+    !isThrottled && pState && Number.isFinite(pState.daily_cap_bonus_today)
+      ? Math.max(0, Number(pState.daily_cap_bonus_today))
+      : 0;
+  const effectiveLimit = effCap > 0 ? effCap + bonusToday : 0;
+  const capDenominator = effectiveLimit === 0 ? "Unlimited" : String(effectiveLimit);
+  const bonusTag = bonusToday > 0 && effectiveLimit > 0 ? ` (+${bonusToday} bonus)` : "";
 
   if (el.dailyCapBadge) {
     if (capReached) {
-      el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator} (Cap Reached)`;
-    } else if (overrideActiveToday && effCap > 0 && pubToday >= effCap) {
-      el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator} (Cap Override)`;
+      el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator}${bonusTag} (Cap Reached)`;
     } else {
-      el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator}`;
+      el.dailyCapBadge.textContent = `Published Today: ${pubToday} / ${capDenominator}${bonusTag}`;
     }
     el.dailyCapBadge.classList.toggle("cap-reached", capReached);
   }
@@ -536,39 +541,50 @@ function renderSourceQueue() {
 }
 
 async function loadSourceQueue() {
-  const items = await apiJson("/api/source-queue");
-  state.sourceQueue = items;
-  renderSourceQueue();
-  updateFastPolling();
+  try {
+    const items = await apiJson("/api/source-queue");
+    state.sourceQueue = items;
+    renderSourceQueue();
+    updateFastPolling();
+  } catch (err) {
+    setFeedback(el.formFeedback, `Failed to load link queue: ${err.message}`, true);
+  }
 }
 
 async function loadJobs() {
-  const jobs = await apiJson("/api/jobs");
-  state.jobs = jobs;
+  try {
+    const jobs = await apiJson("/api/jobs");
+    state.jobs = jobs;
 
-  if (!jobs.length) {
-    el.jobMonitor.classList.add("hidden");
+    if (!jobs.length) {
+      el.jobMonitor.classList.add("hidden");
+      renderSourceQueue();
+      updateFastPolling();
+      return;
+    }
+
+    if (!state.activeJobId || !jobs.some((j) => j.job_id === state.activeJobId)) {
+      state.activeJobId = jobs[0].job_id;
+    }
+
+    el.jobSelect.innerHTML = jobs
+      .map((j) => {
+        const selected = j.job_id === state.activeJobId ? "selected" : "";
+        const shortSource = j.source.length > 42 ? `...${j.source.slice(-39)}` : j.source;
+        return `<option value="${escapeHtml(j.job_id)}" ${selected}>${escapeHtml(j.job_id)} (${escapeHtml(j.status)}) — ${escapeHtml(shortSource)}</option>`;
+      })
+      .join("");
+
+    const active = jobs.find((j) => j.job_id === state.activeJobId) || jobs[0];
+    renderActiveJob(active);
     renderSourceQueue();
     updateFastPolling();
-    return;
+  } catch (err) {
+    if (el.activeJobError) {
+      el.activeJobError.textContent = `Unable to refresh pipeline jobs: ${err.message}`;
+      el.activeJobError.classList.remove("hidden");
+    }
   }
-
-  if (!state.activeJobId || !jobs.some((j) => j.job_id === state.activeJobId)) {
-    state.activeJobId = jobs[0].job_id;
-  }
-
-  el.jobSelect.innerHTML = jobs
-    .map((j) => {
-      const selected = j.job_id === state.activeJobId ? "selected" : "";
-      const shortSource = j.source.length > 42 ? `...${j.source.slice(-39)}` : j.source;
-      return `<option value="${escapeHtml(j.job_id)}" ${selected}>${escapeHtml(j.job_id)} (${escapeHtml(j.status)}) — ${escapeHtml(shortSource)}</option>`;
-    })
-    .join("");
-
-  const active = jobs.find((j) => j.job_id === state.activeJobId) || jobs[0];
-  renderActiveJob(active);
-  renderSourceQueue();
-  updateFastPolling();
 }
 
 function updateShortsCountUI(count) {
@@ -680,6 +696,11 @@ async function loadClips({ forceRender = false } = {}) {
     }
 
     el.clipsGrid.innerHTML = clips.map((clip) => renderClipCard(clip)).join("");
+  } catch (err) {
+    setFeedback(el.clipsFeedback, `Failed to load pending shorts: ${err.message}`, true);
+    if (!state.shortsLoaded && el.clipsGrid) {
+      el.clipsGrid.innerHTML = `<div class="error-banner">Unable to load pending 9:16 shorts: ${escapeHtml(err.message)}</div>`;
+    }
   } finally {
     if (el.refreshClipsBtn) {
       el.refreshClipsBtn.disabled = false;
@@ -802,91 +823,104 @@ async function loadPlatformHealth(forceRefresh = false) {
 }
 
 async function loadQueue() {
-  const rawItems = await apiJson("/api/queue?active_only=true");
-  const items = rawItems.filter((item) => item.status !== "published" && item.status !== "dry_run");
-  state.queueItems = items;
-  el.queueCount.textContent = `${items.length} ${items.length === 1 ? "item" : "items"}`;
-  updateForcePublishButton();
+  try {
+    const { data: rawItems, response } = await _fetchJsonResponse("/api/queue?active_only=true&limit=500");
+    const items = (rawItems || []).filter((item) => item.status !== "published" && item.status !== "dry_run");
+    const headerTotalRaw = Number(response.headers.get("X-Total-Count"));
+    const totalCount =
+      Number.isFinite(headerTotalRaw) && headerTotalRaw >= items.length ? headerTotalRaw : items.length;
+    state.queueItems = items;
+    el.queueCount.textContent =
+      totalCount > items.length
+        ? `${totalCount} items (showing top ${items.length})`
+        : `${totalCount} ${totalCount === 1 ? "item" : "items"}`;
+    updateForcePublishButton();
 
-  if (!items.length) {
-    el.queueTbody.innerHTML = '<tr><td colspan="8" class="empty-cell">No pending or active publish items.</td></tr>';
-    return;
+    if (!items.length) {
+      el.queueTbody.innerHTML = '<tr><td colspan="8" class="empty-cell">No pending or active publish items.</td></tr>';
+      return;
+    }
+
+    el.queueTbody.innerHTML = items
+      .map((item, idx) => {
+        const modeBadge = item.dry_run
+          ? '<span class="pill pill-safe">DRY_RUN</span>'
+          : '<span class="pill pill-live">LIVE</span>';
+        const viralScore = Number.isFinite(Number(item.viral_score))
+          ? Math.round(Number(item.viral_score))
+          : 0;
+        const scoreBadgeClass = viralScore >= 85 ? "score-pill score-high" : "score-pill";
+        const durSeconds = Number(item.duration);
+        const durChip =
+          Number.isFinite(durSeconds) && durSeconds > 0
+            ? `<span class="tag-chip neutral">${Math.round(durSeconds)}s</span>`
+            : "";
+        const priorityRow = `
+          <div class="queue-priority-row">
+            <span class="rank-chip">#${idx + 1}</span>
+            <span class="${scoreBadgeClass}">${escapeHtml(viralScore)}/100 Viral</span>
+            ${durChip}
+          </div>
+        `;
+        const metaBits = [
+          item.creator ? `@${escapeHtml(item.creator)}` : null,
+          item.game ? escapeHtml(item.game) : null,
+          item.platforms && item.platforms.length ? escapeHtml(item.platforms.join(", ")) : "default",
+        ]
+          .filter(Boolean)
+          .join(" &middot; ");
+        const tagsText = (item.tags || []).map((t) => `#${t.replace(/^#/, "")}`).join(" ");
+        const platformChips = renderPlatformChips(item.platform_results);
+        const detailBits = [];
+        if (item.external_post_id) {
+          detailBits.push(`<div class="mono text-success">${escapeHtml(item.external_post_id)}</div>`);
+        }
+        if (item.last_error) {
+          detailBits.push(`<div class="mono text-danger">${escapeHtml(item.last_error)}</div>`);
+        }
+        const schedIso = item.next_attempt_at || item.next_retry_at;
+        if (schedIso) {
+          detailBits.push(
+            `<div class="mono text-info">Scheduled: ${escapeHtml(formatTimestamp(schedIso))} (${escapeHtml(formatCountdown(schedIso))})</div>`,
+          );
+        } else if (!detailBits.length) {
+          detailBits.push('<span class="mono text-muted">ready</span>');
+        }
+        const detail = `${detailBits.join("")}${platformChips}`;
+
+        const canRetry = item.status === "failed" || item.status === "retry" || item.status === "partial";
+        const retryBtn = canRetry
+          ? `<button type="button" class="btn btn-ghost btn-sm retry-btn" data-job-id="${escapeHtml(item.job_id)}">Retry</button>`
+          : '<span class="mono text-muted">-</span>';
+
+        return `
+          <tr>
+            <td>
+              ${priorityRow}
+              <strong>${escapeHtml(item.clip_id)}</strong>
+              <div class="mono text-muted">${escapeHtml(item.job_id)}</div>
+            </td>
+            <td>${metaBits || "-"}</td>
+            <td>
+              ${item.title ? `<div><strong>${escapeHtml(item.title)}</strong></div>` : ""}
+              <div>${escapeHtml(item.description || item.caption)}</div>
+              ${tagsText ? `<div class="mono text-accent">${escapeHtml(tagsText)}</div>` : ""}
+            </td>
+            <td>${modeBadge}</td>
+            <td><span class="status-pill status-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></td>
+            <td class="mono">${escapeHtml(item.attempts)} / ${escapeHtml(item.max_attempts)}</td>
+            <td>${detail}</td>
+            <td>${retryBtn}</td>
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    setFeedback(el.queueFeedback, `Failed to load queue: ${err.message}`, true);
+    if (el.queueTbody && !(state.queueItems || []).length) {
+      el.queueTbody.innerHTML = `<tr><td colspan="8" class="empty-cell">Unable to load publish queue: ${escapeHtml(err.message)}</td></tr>`;
+    }
   }
-
-  el.queueTbody.innerHTML = items
-    .map((item, idx) => {
-      const modeBadge = item.dry_run
-        ? '<span class="pill pill-safe">DRY_RUN</span>'
-        : '<span class="pill pill-live">LIVE</span>';
-      const viralScore = Number.isFinite(Number(item.viral_score))
-        ? Math.round(Number(item.viral_score))
-        : 0;
-      const scoreBadgeClass = viralScore >= 85 ? "score-pill score-high" : "score-pill";
-      const durSeconds = Number(item.duration);
-      const durChip =
-        Number.isFinite(durSeconds) && durSeconds > 0
-          ? `<span class="tag-chip neutral">${Math.round(durSeconds)}s</span>`
-          : "";
-      const priorityRow = `
-        <div class="queue-priority-row">
-          <span class="rank-chip">#${idx + 1}</span>
-          <span class="${scoreBadgeClass}">${escapeHtml(viralScore)}/100 Viral</span>
-          ${durChip}
-        </div>
-      `;
-      const metaBits = [
-        item.creator ? `@${escapeHtml(item.creator)}` : null,
-        item.game ? escapeHtml(item.game) : null,
-        item.platforms && item.platforms.length ? escapeHtml(item.platforms.join(", ")) : "default",
-      ]
-        .filter(Boolean)
-        .join(" &middot; ");
-      const tagsText = (item.tags || []).map((t) => `#${t.replace(/^#/, "")}`).join(" ");
-      const platformChips = renderPlatformChips(item.platform_results);
-      const detailBits = [];
-      if (item.external_post_id) {
-        detailBits.push(`<div class="mono text-success">${escapeHtml(item.external_post_id)}</div>`);
-      }
-      if (item.last_error) {
-        detailBits.push(`<div class="mono text-danger">${escapeHtml(item.last_error)}</div>`);
-      }
-      const schedIso = item.next_attempt_at || item.next_retry_at;
-      if (schedIso) {
-        detailBits.push(
-          `<div class="mono text-info">Scheduled: ${escapeHtml(formatTimestamp(schedIso))} (${escapeHtml(formatCountdown(schedIso))})</div>`,
-        );
-      } else if (!detailBits.length) {
-        detailBits.push('<span class="mono text-muted">ready</span>');
-      }
-      const detail = `${detailBits.join("")}${platformChips}`;
-
-      const canRetry = item.status === "failed" || item.status === "retry" || item.status === "partial";
-      const retryBtn = canRetry
-        ? `<button type="button" class="btn btn-ghost btn-sm retry-btn" data-job-id="${escapeHtml(item.job_id)}">Retry</button>`
-        : '<span class="mono text-muted">-</span>';
-
-      return `
-        <tr>
-          <td>
-            ${priorityRow}
-            <strong>${escapeHtml(item.clip_id)}</strong>
-            <div class="mono text-muted">${escapeHtml(item.job_id)}</div>
-          </td>
-          <td>${metaBits || "-"}</td>
-          <td>
-            ${item.title ? `<div><strong>${escapeHtml(item.title)}</strong></div>` : ""}
-            <div>${escapeHtml(item.description || item.caption)}</div>
-            ${tagsText ? `<div class="mono text-accent">${escapeHtml(tagsText)}</div>` : ""}
-          </td>
-          <td>${modeBadge}</td>
-          <td><span class="status-pill status-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></td>
-          <td class="mono">${escapeHtml(item.attempts)} / ${escapeHtml(item.max_attempts)}</td>
-          <td>${detail}</td>
-          <td>${retryBtn}</td>
-        </tr>
-      `;
-    })
-    .join("");
 }
 
 function renderPublishedPlatformCell(info) {
@@ -916,51 +950,57 @@ async function loadPublishedCount() {
 
 async function loadPublished() {
   const includeDryRun = Boolean(el.includeDryRunToggle && el.includeDryRunToggle.checked);
-  const items = await apiJson(`/api/published?include_dry_run=${includeDryRun ? "true" : "false"}`);
-  el.publishedCount.textContent = `${items.length} ${items.length === 1 ? "published" : "published"}`;
+  try {
+    const items = await apiJson(`/api/published?include_dry_run=${includeDryRun ? "true" : "false"}`);
+    el.publishedCount.textContent = `${items.length} ${items.length === 1 ? "published" : "published"}`;
 
-  if (!includeDryRun) {
-    el.publishedNavBadge.textContent = String(items.length);
-    el.publishedNavBadge.classList.toggle("hidden", items.length === 0);
+    if (!includeDryRun) {
+      el.publishedNavBadge.textContent = String(items.length);
+      el.publishedNavBadge.classList.toggle("hidden", items.length === 0);
+    }
+
+    if (!items.length) {
+      el.publishedTbody.innerHTML =
+        '<tr><td colspan="8" class="empty-cell">No published clips found for the current filter.</td></tr>';
+      return;
+    }
+
+    el.publishedTbody.innerHTML = items
+      .map((item) => {
+        const pr = item.platform_results || {};
+        const publishedWhen = formatTimestamp(item.published_at || item.updated_at);
+        const modeBadge = item.dry_run
+          ? '<span class="pill pill-safe">DRY_RUN</span>'
+          : '<span class="pill pill-live">LIVE</span>';
+        return `
+          <tr>
+            <td>
+              <strong>${escapeHtml(item.title || item.clip_id)}</strong>
+              <div class="mono">${escapeHtml(item.clip_id)}</div>
+            </td>
+            <td>
+              ${item.creator ? `<div>@${escapeHtml(item.creator)}</div>` : ""}
+              ${item.game ? `<div class="mono text-muted">${escapeHtml(item.game)}</div>` : ""}
+              ${!item.creator && !item.game ? "-" : ""}
+            </td>
+            <td class="mono">${escapeHtml(publishedWhen)}</td>
+            <td>${renderPublishedPlatformCell(pr.youtube)}</td>
+            <td>${renderPublishedPlatformCell(pr.facebook)}</td>
+            <td>${renderPublishedPlatformCell(pr.tiktok)}</td>
+            <td>${renderPublishedPlatformCell(pr.instagram)}</td>
+            <td>
+              ${modeBadge}
+              ${item.external_post_id ? `<div class="mono text-success" style="margin-top:4px">${escapeHtml(item.external_post_id)}</div>` : ""}
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  } catch (err) {
+    if (el.publishedTbody) {
+      el.publishedTbody.innerHTML = `<tr><td colspan="8" class="empty-cell">Unable to load published history: ${escapeHtml(err.message)}</td></tr>`;
+    }
   }
-
-  if (!items.length) {
-    el.publishedTbody.innerHTML =
-      '<tr><td colspan="8" class="empty-cell">No published clips found for the current filter.</td></tr>';
-    return;
-  }
-
-  el.publishedTbody.innerHTML = items
-    .map((item) => {
-      const pr = item.platform_results || {};
-      const publishedWhen = formatTimestamp(item.published_at || item.updated_at);
-      const modeBadge = item.dry_run
-        ? '<span class="pill pill-safe">DRY_RUN</span>'
-        : '<span class="pill pill-live">LIVE</span>';
-      return `
-        <tr>
-          <td>
-            <strong>${escapeHtml(item.title || item.clip_id)}</strong>
-            <div class="mono">${escapeHtml(item.clip_id)}</div>
-          </td>
-          <td>
-            ${item.creator ? `<div>@${escapeHtml(item.creator)}</div>` : ""}
-            ${item.game ? `<div class="mono text-muted">${escapeHtml(item.game)}</div>` : ""}
-            ${!item.creator && !item.game ? "-" : ""}
-          </td>
-          <td class="mono">${escapeHtml(publishedWhen)}</td>
-          <td>${renderPublishedPlatformCell(pr.youtube)}</td>
-          <td>${renderPublishedPlatformCell(pr.facebook)}</td>
-          <td>${renderPublishedPlatformCell(pr.tiktok)}</td>
-          <td>${renderPublishedPlatformCell(pr.instagram)}</td>
-          <td>
-            ${modeBadge}
-            ${item.external_post_id ? `<div class="mono text-success" style="margin-top:4px">${escapeHtml(item.external_post_id)}</div>` : ""}
-          </td>
-        </tr>
-      `;
-    })
-    .join("");
 }
 
 function syncClipModeInput() {
@@ -1509,10 +1549,12 @@ if (el.forcePublishBtn) {
           true,
         );
       } else {
-        const nextMsg =
-          result && result.state && result.state.next_scheduled_at
-            ? ` Next clip scheduled ${formatCountdown(result.state.next_scheduled_at)} (30–120m window).`
-            : "";
+        let nextMsg = "";
+        if (result && result.state && result.state.next_scheduled_at) {
+          nextMsg = result.state.daily_cap_reached
+            ? ` Daily cap reached — next clip scheduled ${formatCountdown(result.state.next_scheduled_at)}.`
+            : ` Next clip scheduled ${formatCountdown(result.state.next_scheduled_at)} (30–120m window).`;
+        }
         setFeedback(
           el.queueFeedback,
           `Force published ${result.count} clip(s) (${result.dry_run ? "DRY_RUN" : "LIVE"}).${nextMsg}`,
@@ -1607,7 +1649,7 @@ async function init() {
   } else if (state.route === "analytics") {
     initialLoads.push(loadAnalytics(false));
   }
-  await Promise.all(initialLoads);
+  await Promise.allSettled(initialLoads);
 
   state.countdownTimer = setInterval(renderPublisherState, 1000);
   state.idleTimer = setInterval(() => {

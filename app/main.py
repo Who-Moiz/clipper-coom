@@ -23,6 +23,7 @@ from app.models import (
     SourceQueueItem,
     SourceQueueSubmitRequest,
 )
+from app.publisher import PublishRetryConflictError
 from app.render import make_windows_safe_name, probe_qsv_support
 from app.service import PipelineService, PublishForceError
 
@@ -230,11 +231,15 @@ def create_app(
     @application.get("/api/queue", response_model=list[PublishItem])
     def list_queue(
         request: Request,
+        response: Response,
         limit: int = Query(default=100, ge=1, le=500),
         status: str | None = Query(default=None),
         active_only: bool = Query(default=False),
     ) -> list[PublishItem]:
-        return _get_service(request).list_queue(limit=limit, status=status, active_only=active_only)
+        svc = _get_service(request)
+        items = svc.list_queue(limit=limit, status=status, active_only=active_only)
+        response.headers["X-Total-Count"] = str(svc.count_queue(status=status, active_only=active_only))
+        return items
 
     @application.get("/api/published", response_model=list[PublishItem])
     def list_published(
@@ -319,7 +324,10 @@ def create_app(
 
     @application.post("/api/queue/{job_id}/retry", response_model=PublishItem)
     def retry_queue_item(job_id: str, request: Request) -> PublishItem:
-        updated = _get_service(request).retry_queue_item(job_id)
+        try:
+            updated = _get_service(request).retry_queue_item(job_id)
+        except PublishRetryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Publish item '{job_id}' not found")
         return updated

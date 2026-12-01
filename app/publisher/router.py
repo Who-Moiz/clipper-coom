@@ -447,11 +447,10 @@ def process_queue_batch(
         return []
 
     today_local_str = current_now.astimezone(tz).date().isoformat()
-    override_active = bool(pub_state.daily_cap_override_date == today_local_str)
-    use_force_window = force or override_active
+    del today_local_str
     active_daily_cap = pub_state.effective_daily_cap if eff_adaptive else eff_max_per_day
 
-    if use_force_window:
+    if force:
         low_sec, high_sec = _resolve_drip_bounds_seconds(
             client,
             force_min_delay_minutes,
@@ -476,7 +475,13 @@ def process_queue_batch(
             low_sec, high_sec = n_low_sec, n_high_sec
         apply_smart_nudging = eff_smart
 
-    if not force and not eff_dry_mode and active_daily_cap > 0 and pub_state.daily_cap_reached:
+    at_daily_cap = (
+        not force
+        and not eff_dry_mode
+        and active_daily_cap > 0
+        and pub_state.daily_cap_reached
+    )
+    if at_daily_cap and not queue.has_due_partial_item(now=current_now):
         tomorrow_slot = _ensure_tomorrow_cap_schedule(
             queue,
             current_now=current_now,
@@ -495,7 +500,12 @@ def process_queue_batch(
         return []
 
     processed: list[PublishItem] = []
-    item = queue.claim_next_due(now=current_now, respect_pause=True, ignore_schedule=force)
+    item = queue.claim_next_due(
+        now=current_now,
+        respect_pause=True,
+        ignore_schedule=force,
+        partial_only=at_daily_cap,
+    )
     if item is None:
         return processed
 
@@ -566,6 +576,13 @@ def process_queue_batch(
                 dry_run=bool(item.dry_run),
                 now=current_now,
             )
+
+        if force and not quota_paused and not eff_dry_mode and updated.status == "published":
+            queue.grant_daily_cap_bonus(
+                now=current_now,
+                max_per_day=eff_max_per_day,
+                local_tz=tz,
+            )
     except ZernioPublishError as exc:
         halt_kind = exc.pause_kind or classify_publish_halt_error(str(exc), status_code=exc.status_code)
         if exc.is_quota_error or halt_kind is not None:
@@ -627,7 +644,7 @@ def process_queue_batch(
     if should_schedule_next:
         after_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=tz)
         after_cap = after_state.effective_daily_cap if eff_adaptive else eff_max_per_day
-        if not use_force_window and not eff_dry_mode and after_cap > 0 and after_state.daily_cap_reached:
+        if not eff_dry_mode and after_cap > 0 and after_state.daily_cap_reached:
             tomorrow_slot = compute_tomorrow_first_optimal_slot(
                 current_now,
                 optimal_hours=eff_hours,
@@ -661,7 +678,7 @@ def process_queue_batch(
             scheduled_next = queue.schedule_next_at(
                 target_utc,
                 now=current_now,
-                include_retries=use_force_window,
+                include_retries=force,
             )
             if scheduled_next is not None:
                 logger.info(

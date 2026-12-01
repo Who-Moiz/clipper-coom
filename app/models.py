@@ -187,7 +187,7 @@ class PublisherState(BaseModel):
     clean_days_at_cap: int = 0
     last_cap_eval_date: str | None = None
     daily_cap_reached: bool = False
-    daily_cap_override_date: str | None = None
+    daily_cap_bonus_today: int = 0
     updated_at: str = ""
 
 

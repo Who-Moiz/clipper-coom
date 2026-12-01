@@ -18,6 +18,7 @@ from app.publisher import (
     DEFAULT_PUBLISH_PLATFORMS,
     MultiPlatformPublisher,
     PublishQueue,
+    PublishRetryConflictError,
     ZernioClient,
     ZernioPublishError,
     build_post_caption,
@@ -1871,7 +1872,7 @@ def test_raised_daily_cap_preserves_strict_one_by_one_and_quota_pause(
                             },
                         },
                     }
-                if item.clip_id == "raised-17" and scenario["mode"] == "quota_17":
+                if item.clip_id == scenario.get("quota_target", "raised-17") and scenario["mode"] == "quota_17":
                     return {
                         "dry_run": False,
                         "external_post_id": None,
@@ -1927,21 +1928,31 @@ def test_raised_daily_cap_preserves_strict_one_by_one_and_quota_pause(
     assert set(res1[0].platform_results.keys()) == set(DEFAULT_PUBLISH_PLATFORMS)
     assert service.queue.get(i16.job_id).status == "pending"  # type: ignore[union-attr]
 
-    # When raised-16 becomes partial/retryable, raised-17 MUST NOT overtake raised-16 before backoff finishes.
+    # When raised-16 enters 5s backoff, ready raised-17 does NOT starve; once raised-16 backoff finishes,
+    # raised-16 completes cleanly (and triggers quota-pause on another item when simulated).
     scenario["mode"] = "retry_16"
     t2 = t1 + timedelta(minutes=10)
     res2, _ = service.process_queue(max_items=10, dry_run=False, now=t2, local_tz=timezone.utc)
     assert len(res2) == 1 and res2[0].status == "partial"
-    blocked_mid_retry, _ = service.process_queue(
+
+    i18 = service.queue.enqueue(
+        clip_id="raised-18",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "r18.mp4")),
+        caption="18",
+        dry_run=False,
+    )
+
+    # At t2+2s while raised-16 is in 5s backoff, ready raised-17 can advance without starving.
+    res_17_during_backoff, _ = service.process_queue(
         max_items=10,
         dry_run=False,
         now=t2 + timedelta(seconds=2),
+        delay_fn=lambda lo, hi: lo,
         local_tz=timezone.utc,
     )
-    assert blocked_mid_retry == []
-    assert service.queue.get(i17.job_id).status == "pending"  # type: ignore[union-attr]
+    assert len(res_17_during_backoff) == 1 and res_17_during_backoff[0].job_id == i17.job_id
 
-    # Once raised-16 recovers cleanly, raised-17 moves next and triggers quota-pause cleanly on 429/limit.
+    # Once raised-16 backoff finishes at t2+10s, partial raised-16 recovers FIRST ahead of pending raised-18.
     scenario["mode"] = "ok"
     res3, _ = service.process_queue(
         max_items=10,
@@ -1953,13 +1964,15 @@ def test_raised_daily_cap_preserves_strict_one_by_one_and_quota_pause(
     assert len(res3) == 1 and res3[0].job_id == i16.job_id and res3[0].status == "published"
 
     scenario["mode"] = "quota_17"
+    scenario["quota_target"] = i18.clip_id
     t4 = t2 + timedelta(minutes=11)
+    service.queue.schedule_next_at(t4, now=t2 + timedelta(seconds=10))
     res4, _ = service.process_queue(max_items=10, dry_run=False, now=t4, local_tz=timezone.utc)
     assert len(res4) == 1
     p_state = service.get_publisher_state(now=t4, local_tz=timezone.utc)
     assert p_state.publish_paused is True
     assert p_state.paused_platform == "youtube"
-    assert p_state.published_today == 16
+    assert p_state.published_today == 17
     assert p_state.publish_max_per_day == 20
     assert p_state.daily_cap_reached is False
 
@@ -2202,50 +2215,52 @@ def test_force_publish_next_bypasses_cap_resets_drip_and_reverts_tomorrow(
         observed_bounds.append((lo, hi))
         return 45 * 60
 
-    # Force publish c15 immediately despite cap=14 and tomorrow cap schedule; resets timer to 45m (off-peak 17:15).
+    # Force publish c15 once despite cap=14; grants strictly single-use +1 bonus and schedules c16 tomorrow.
     forced, eff_dry, st1 = service.force_publish_next(
         dry_run=False,
         now=t0,
         delay_fn=_force_delay,
+        jitter_fn=lambda lo, hi: 10,
         local_tz=timezone.utc,
     )
     assert eff_dry is False
     assert [x.clip_id for x in forced] == ["fcap-15"]
     assert forced[0].status == "published"
     assert not v15.exists()
-    assert observed_bounds == [(30 * 60, 120 * 60)]
-    assert st1.daily_cap_override_date == "2026-03-10"
-    assert st1.daily_cap_reached is False
+    assert observed_bounds == []
+    assert st1.daily_cap_bonus_today == 1
+    assert st1.daily_cap_reached is True
     assert st1.published_today == 15
-    expected_next_16 = t0 + timedelta(minutes=45)
-    assert st1.next_scheduled_at == expected_next_16.isoformat()
+    # Cap 14 + 1 forced = 15 reached -> next clip c16 schedules tomorrow's morning optimal window (11:10 UTC).
+    expected_tomorrow_16 = datetime(2026, 3, 11, 11, 10, 0, tzinfo=timezone.utc)
+    assert st1.next_scheduled_at == expected_tomorrow_16.isoformat()
 
-    # Premature tick does not fire c16 before 45m elapse.
-    early, _ = service.process_queue(dry_run=False, now=t0 + timedelta(minutes=30), local_tz=timezone.utc)
-    assert early == []
+    # Later ticks on the same day do NOT bypass cap (no c16 auto-publish on 2026-03-10).
+    blocked_late, _ = service.process_queue(
+        dry_run=False, now=t0 + timedelta(minutes=60), local_tz=timezone.utc
+    )
+    assert blocked_late == []
+    assert service.queue.get(c16.job_id).status == "pending"  # type: ignore[union-attr]
 
-    # Once 45m elapse, automatic drip publishes c16 without cap block and uses 30-120m window for today.
-    def _second_today_delay(lo: int, hi: int) -> int:
-        observed_bounds.append((lo, hi))
-        return 60 * 60
-
+    # Next calendar day: daily_cap_bonus_today auto-resets, so once tomorrow's optimal window arrives, c16 runs cleanly.
+    tomorrow_dt = expected_tomorrow_16
     auto_16, _ = service.process_queue(
         dry_run=False,
-        now=expected_next_16,
-        delay_fn=_second_today_delay,
+        now=tomorrow_dt,
+        delay_fn=lambda lo, hi: (observed_bounds.append((lo, hi)) or lo),
         local_tz=timezone.utc,
     )
     assert [x.job_id for x in auto_16] == [c16.job_id]
     assert auto_16[0].status == "published"
     assert not v16.exists()
-    assert observed_bounds == [(30 * 60, 120 * 60), (30 * 60, 120 * 60)]
-    st2 = service.get_publisher_state(now=expected_next_16, local_tz=timezone.utc)
-    assert st2.published_today == 16
+    assert observed_bounds == [(90 * 60, 140 * 60)]
+    st2 = service.get_publisher_state(now=tomorrow_dt, local_tz=timezone.utc)
+    assert st2.daily_cap_bonus_today == 0
+    assert st2.published_today == 1
     assert st2.daily_cap_reached is False
-    assert st2.next_scheduled_at == (expected_next_16 + timedelta(minutes=60)).isoformat()
 
-    # Next calendar day: override auto-resets, reverting to 90-140m + smart nudging.
-    tomorrow_dt = datetime(2026, 3, 11, 20, 0, 0, tzinfo=timezone.utc)
+    # Forcing c17 while below cap grants +1 bonus and resets ONLY that immediate timer to 30-120m;
+    # subsequent auto-drip reverts back to normal 90-140m bounds.
     c18 = service.queue.enqueue(
         clip_id="fcap-18",
         video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "fc_18.mp4")),
@@ -2253,21 +2268,28 @@ def test_force_publish_next_bypasses_cap_resets_drip_and_reverts_tomorrow(
         platforms=DEFAULT_PUBLISH_PLATFORMS,
         dry_run=False,
     )
-
-    def _tomorrow_delay(lo: int, hi: int) -> int:
-        observed_bounds.append((lo, hi))
-        return lo
-
-    tomorrow_res, _ = service.process_queue(
+    forced_17, _, st_f17 = service.force_publish_next(
         dry_run=False,
-        now=tomorrow_dt,
-        delay_fn=_tomorrow_delay,
+        now=tomorrow_dt + timedelta(minutes=10),
+        delay_fn=_force_delay,
+        local_tz=timezone.utc,
+    )
+    assert [x.job_id for x in forced_17] == [c17.job_id]
+    assert observed_bounds[-1] == (30 * 60, 120 * 60)
+    assert st_f17.daily_cap_bonus_today == 1
+    assert st_f17.daily_cap_reached is False
+
+    next_18_dt = datetime.fromisoformat(st_f17.next_scheduled_at)  # type: ignore[arg-type]
+    auto_18, _ = service.process_queue(
+        dry_run=False,
+        now=next_18_dt,
+        delay_fn=lambda lo, hi: (observed_bounds.append((lo, hi)) or lo),
         jitter_fn=lambda lo, hi: 5,
         local_tz=timezone.utc,
     )
-    assert [x.job_id for x in tomorrow_res] == [c17.job_id]
+    assert [x.job_id for x in auto_18] == [c18.job_id]
     assert observed_bounds[-1] == (90 * 60, 140 * 60)
-    assert c18.job_id and published_order == ["fcap-15", "fcap-16", "fcap-17"]
+    assert published_order == ["fcap-15", "fcap-16", "fcap-17", "fcap-18"]
 
 
 def test_force_publish_next_preserves_clip_and_pauses_on_platform_quota(
@@ -2850,10 +2872,13 @@ def test_viral_score_priority_order_partial_duration_and_backfill(tmp_path: Path
         "clip-low-old",
     ]
 
-    # In-backoff partial head item holds head-of-line so lower-priority clips never overtake it.
-    assert queue.claim_next_due(now=t0 + timedelta(seconds=1)) is None
+    # Future backoff on partial head item must NOT starve ready pending items behind it.
+    st_during_backoff = queue.get_publisher_state(now=t0 + timedelta(seconds=1))
+    assert st_during_backoff.next_scheduled_clip_id == "clip-tie-short-old"
+    due_while_partial_waiting = queue.claim_next_due(now=t0 + timedelta(seconds=1))
+    assert due_while_partial_waiting is not None and due_while_partial_waiting.clip_id == "clip-tie-short-old"
 
-    # Once backoff expires at t0+10s, partial clip claims FIRST ahead of 90-score pending clips.
+    # Once backoff expires at t0+10s, partial clip recovers FIRST ahead of remaining 90-score pending clips.
     first_claim = queue.claim_next_due(now=t0 + timedelta(seconds=10))
     assert first_claim is not None and first_claim.clip_id == "clip-partial-low"
 
@@ -2861,7 +2886,7 @@ def test_viral_score_priority_order_partial_duration_and_backfill(tmp_path: Path
     rest: list[str] = []
     while (claimed := queue.claim_next_due(now=t0 + timedelta(seconds=11))) is not None:
         rest.append(claimed.clip_id)
-    assert rest == ["clip-tie-short-old", "clip-tie-short-new", "clip-tie-long", "clip-low-old"]
+    assert rest == ["clip-tie-short-new", "clip-tie-long", "clip-low-old"]
     assert tie_long.viral_score == 90.0
     assert tie_short_old.duration == 32.0
     assert tie_short_new.duration == 32.0
@@ -2980,3 +3005,303 @@ def test_zernio_client_get_accounts_health_handles_success_and_errors(tmp_path: 
         net_res = ZernioClient(settings=settings, client=net_http).get_accounts_health()
     assert net_res["health_unavailable"] is True
     assert "network error" in net_res["reason"].lower()
+
+
+def test_reconcile_interrupted_publishes_and_reset_for_retry_conflict_guard(tmp_path: Path) -> None:
+    queue = PublishQueue(tmp_path / "recover.db")
+    t0 = datetime(2026, 4, 2, 10, 0, 0, tzinfo=timezone.utc)
+
+    # Row 1: interrupted before any platform succeeded -> must move back to 'retry'
+    r1 = queue.enqueue(clip_id="rec-1", video_path=str(tmp_path / "r1.mp4"), caption="1", dry_run=False)
+    c1 = queue.claim_next_due(now=t0)
+    assert c1 is not None and c1.status == "processing"
+
+    # Row 2: interrupted after one platform succeeded -> must move to 'partial'
+    r2 = queue.enqueue(
+        clip_id="rec-2",
+        video_path=str(tmp_path / "r2.mp4"),
+        caption="2",
+        dry_run=False,
+        platform_results={"youtube": {"status": "published", "post_id": "yt1"}},
+    )
+    c2 = queue.claim_next_due(now=t0)
+    assert c2 is not None and c2.status == "processing"
+
+    # Attempting to manually retry a processing item must raise PublishRetryConflictError
+    with pytest.raises(PublishRetryConflictError):
+        queue.reset_for_retry(r1.job_id)
+
+    reconciled_count = queue.reconcile_interrupted_publishes(now=t0 + timedelta(seconds=5))
+    assert reconciled_count == 2
+
+    rec1 = queue.get(r1.job_id)
+    rec2 = queue.get(r2.job_id)
+    assert rec1 is not None and rec1.status == "retry"
+    assert rec1.last_error == "Interrupted by server restart"
+    assert rec2 is not None and rec2.status == "partial"
+    assert rec2.last_error == "Interrupted by server restart"
+
+    # Retrying reconciled failed/retry/partial works; published rows cannot be reset either.
+    reset_ok = queue.reset_for_retry(r2.job_id)
+    assert reset_ok is not None and reset_ok.status == "pending"
+    assert "youtube" in reset_ok.platform_results
+
+    done_item = queue.enqueue(clip_id="rec-done", video_path=str(tmp_path / "done.mp4"), caption="done")
+    queue.mark_succeeded(done_item.job_id, external_post_id="ext_done", dry_run=False, now=t0)
+    with pytest.raises(PublishRetryConflictError):
+        queue.reset_for_retry(done_item.job_id)
+
+
+def test_claim_next_due_non_starvation_and_publisher_state_alignment(tmp_path: Path) -> None:
+    queue = PublishQueue(tmp_path / "starve.db")
+    t0 = datetime(2026, 4, 3, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Scheduled future pending clip sets drip gate 60m ahead; overdue retry must still claim now & align state.
+    low_pend = queue.enqueue(
+        clip_id="pend-70", video_path=str(tmp_path / "p70.mp4"), caption="p70", viral_score=70.0, duration=40.0
+    )
+    queue.schedule_next_at(t0 + timedelta(minutes=60), now=t0)
+    high_pend = queue.enqueue(
+        clip_id="pend-95", video_path=str(tmp_path / "p95.mp4"), caption="p95", viral_score=95.0, duration=30.0
+    )
+    due_retry = queue.enqueue(
+        clip_id="retry-50", video_path=str(tmp_path / "r50.mp4"), caption="r50", viral_score=50.0, duration=50.0
+    )
+    queue.mark_failed_or_retry(due_retry.job_id, error="temp 503", retryable=True, base_backoff_seconds=5, now=t0)
+
+    # At t0 + 10s, retry-50 is due now ahead of the 60m drip gate on pending items
+    st_ready = queue.get_publisher_state(now=t0 + timedelta(seconds=10))
+    assert st_ready.next_scheduled_clip_id == "retry-50"
+    claimed_retry = queue.claim_next_due(now=t0 + timedelta(seconds=10))
+    assert claimed_retry is not None and claimed_retry.job_id == due_retry.job_id
+
+    # Now only pending items wait on the 60m drip gate: high_pend (95) arrived with next_attempt_at=NULL
+    # so at t0+60m it will outrank low_pend (70) -> next_scheduled_clip_id aligns to pend-95!
+    st_waiting = queue.get_publisher_state(now=t0 + timedelta(seconds=15))
+    assert st_waiting.next_scheduled_clip_id == "pend-95"
+    assert queue.claim_next_due(now=t0 + timedelta(minutes=30)) is None
+    claimed_high = queue.claim_next_due(now=t0 + timedelta(minutes=60))
+    assert claimed_high is not None and claimed_high.job_id == high_pend.job_id
+    claimed_low = queue.claim_next_due(now=t0 + timedelta(minutes=60))
+    assert claimed_low is not None and claimed_low.job_id == low_pend.job_id
+
+
+def test_force_publish_one_shot_bonus_and_active_207_throttle_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=True,
+        PUBLISH_MAX_PER_DAY=14,
+        ADAPTIVE_CAP_ENABLED=True,
+        ADAPTIVE_CAP_MIN_DAILY=3,
+        ZERNIO_API_KEY="z1",
+        ZERNIO_API_KEY_2="z2",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    t_day = datetime(2026, 4, 4, 15, 0, 0, tzinfo=timezone.utc)
+
+    for idx in range(1, 4):
+        seeded = service.queue.enqueue(
+            clip_id=f"thr-seed-{idx}",
+            video_path=str(_create_dummy_video(settings.OUTPUT_DIR / f"ts_{idx}.mp4")),
+            caption=f"Seed {idx}",
+            platforms=DEFAULT_PUBLISH_PLATFORMS,
+            dry_run=False,
+        )
+        service.queue.mark_succeeded(seeded.job_id, external_post_id=f"t_{idx}", dry_run=False, now=t_day)
+
+    # Simulate an active 207 restriction throttle down to effective_daily_cap=3 (published_today=3)
+    hit_item = service.queue.enqueue(
+        clip_id="thr-hit",
+        video_path=str(_create_dummy_video(settings.OUTPUT_DIR / "th_hit.mp4")),
+        caption="Hit",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+    service.queue.mark_quota_paused(
+        hit_item.job_id,
+        error="spam_risk_too_many_posts",
+        platform="tiktok",
+        pause_kind="quota",
+        max_per_day=14,
+        min_daily_cap=3,
+        now=t_day + timedelta(minutes=1),
+        local_tz=timezone.utc,
+    )
+    service.resume_publishing(now=t_day + timedelta(minutes=2), local_tz=timezone.utc)
+    # Mark hit_item back pending or add extra pending clips
+    service.queue.reset_for_retry(hit_item.job_id)
+    v_next = _create_dummy_video(settings.OUTPUT_DIR / "th_next.mp4")
+    c_next = service.queue.enqueue(
+        clip_id="thr-next", video_path=str(v_next), caption="Next", platforms=DEFAULT_PUBLISH_PLATFORMS, dry_run=False
+    )
+
+    pub_mode = {"fail": False}
+
+    class _MockPub:
+        def __init__(self, *a, **kw) -> None:
+            self.settings = kw.get("settings", settings)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            return None
+
+        def publish(self, item):
+            if pub_mode["fail"]:
+                return {
+                    "dry_run": False,
+                    "all_failed": True,
+                    "retryable": False,
+                    "error_summary": "400 bad request",
+                    "platform_results": {
+                        p: {"status": "failed", "error": "bad request"}
+                        for p in DEFAULT_PUBLISH_PLATFORMS
+                    },
+                }
+            return {
+                "dry_run": False,
+                "external_post_id": f"ok_{item.clip_id}",
+                "platforms": DEFAULT_PUBLISH_PLATFORMS,
+                "succeeded_platforms": DEFAULT_PUBLISH_PLATFORMS,
+                "failed_platforms": [],
+                "partial": False,
+                "all_failed": False,
+                "platform_results": {
+                    p: {"provider": "zernio", "status": "published", "post_id": f"{p}_{item.clip_id}"}
+                    for p in DEFAULT_PUBLISH_PLATFORMS
+                },
+            }
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _MockPub)
+
+    # Forcing while throttled (effective_daily_cap=3 < 14) must NOT grant a bonus or disable throttle for the day.
+    res_force, _, st_after = service.force_publish_next(
+        dry_run=False, now=t_day + timedelta(minutes=5), local_tz=timezone.utc
+    )
+    assert len(res_force) == 1 and res_force[0].status == "published"
+    assert st_after.effective_daily_cap == 3
+    assert st_after.daily_cap_bonus_today == 0
+    assert st_after.daily_cap_reached is True
+
+    # Automatic scheduler remains strictly blocked for the rest of the day
+    auto_blocked, _ = service.process_queue(
+        dry_run=False, now=t_day + timedelta(hours=2), local_tz=timezone.utc
+    )
+    assert auto_blocked == []
+    assert service.queue.get(c_next.job_id).status == "pending"  # type: ignore[union-attr]
+
+    # When not throttled, a FAILED force publish also does NOT increment daily_cap_bonus_today.
+    service.reset_adaptive_cap(now=t_day + timedelta(hours=3), local_tz=timezone.utc)
+    pub_mode["fail"] = True
+    failed_res, _, st_fail = service.force_publish_next(
+        dry_run=False, now=t_day + timedelta(hours=3, minutes=1), local_tz=timezone.utc
+    )
+    assert len(failed_res) == 1 and failed_res[0].status == "failed"
+    assert st_fail.daily_cap_bonus_today == 0
+
+
+def test_cleanup_ass_and_failed_job_source_work_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=True,
+        PUBLISH_MIN_DELAY_MINUTES=0,
+        PUBLISH_MAX_DELAY_MINUTES=0,
+        SMART_SCHEDULER_ENABLED=False,
+        ZERNIO_API_KEY="z1",
+        ZERNIO_API_KEY_2="z2",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    job_id = "job_fail_clean"
+    work_dir = settings.TEMP_DIR / job_id
+    uploaded_src = settings.TEMP_DIR / "uploads" / "failed_vod.mp4"
+    _create_dummy_video(work_dir / "ingest_audio.mp3", content=b"audio")
+    _create_dummy_video(uploaded_src, content=b"vod")
+
+    c1_mp4 = _create_dummy_video(settings.OUTPUT_DIR / "fc1.mp4", content=b"mp4")
+    c1_ass = settings.OUTPUT_DIR / "fc1.ass"
+    c1_ass.write_text("[Script Info]\n", encoding="utf-8")
+
+    service._save_job(
+        PipelineJobStatus(
+            job_id=job_id,
+            source=str(uploaded_src),
+            work_dir=str(work_dir),
+            stage="render",
+            status="failed",
+            error="yt-dlp aborted on clip 2",
+            dry_run=False,
+            rendered_clips=[
+                RenderResult(
+                    clip_id="fc1",
+                    output_path=str(c1_mp4),
+                    ass_path=str(c1_ass),
+                    width=1080,
+                    height=1920,
+                    duration=40.0,
+                    encoder_used="libx264",
+                    framing_mode="full_screen",
+                )
+            ],
+        )
+    )
+    service.queue.enqueue(
+        clip_id="fc1",
+        pipeline_job_id=job_id,
+        video_path=str(c1_mp4),
+        caption="Fail job clip 1",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+
+    class _OkPub:
+        def __init__(self, *a, **kw) -> None:
+            self.settings = settings
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            return None
+
+        def publish(self, item):
+            return {
+                "dry_run": False,
+                "external_post_id": f"ext_{item.clip_id}",
+                "platforms": DEFAULT_PUBLISH_PLATFORMS,
+                "succeeded_platforms": DEFAULT_PUBLISH_PLATFORMS,
+                "failed_platforms": [],
+                "partial": False,
+                "all_failed": False,
+                "platform_results": {
+                    p: {"provider": "zernio", "status": "published", "post_id": f"{p}_{item.clip_id}"}
+                    for p in DEFAULT_PUBLISH_PLATFORMS
+                },
+            }
+
+    monkeypatch.setattr("app.service.MultiPlatformPublisher", _OkPub)
+    t0 = datetime(2026, 4, 5, 12, 0, 0, tzinfo=timezone.utc)
+    done, _ = service.process_queue(dry_run=False, now=t0)
+    assert len(done) == 1 and done[0].status == "published"
+    assert not c1_mp4.exists()
+    assert not c1_ass.exists()
+    assert not work_dir.exists()
+    assert not uploaded_src.exists()
+    job_after = service.get_job(job_id)
+    assert job_after is not None and job_after.source_cleaned_up is True

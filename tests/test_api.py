@@ -2050,7 +2050,6 @@ def test_api_force_publish_next_endpoint_cap_override_drip_and_quota_pause(
     # Seed timestamps cleanly within today's local date so real wall-clock endpoint checks count today's 14.
     local_today_start = datetime.now().astimezone().replace(hour=0, minute=0, second=5, microsecond=0)
     seed_utc = local_today_start.astimezone(timezone.utc)
-    local_today_str = local_today_start.date().isoformat()
 
     with TestClient(app) as client:
         # Empty queue returns HTTP 409 cleanly.
@@ -2139,23 +2138,30 @@ def test_api_force_publish_next_endpoint_cap_override_drip_and_quota_pause(
 
         monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
 
-        # 1. Force publish clip 15 succeeds across 4 platforms, sets daily override, and sets 30-120m drip timer.
-        before_call = datetime.now(timezone.utc)
+        local_tomorrow_str = (local_today_start + timedelta(days=1)).date().isoformat()
+
+        # 1. Force publish clip 15 succeeds across 4 platforms, grants single-use +1 bonus,
+        # consumes that slot immediately (daily_cap_reached stays True at 15/15), and schedules tomorrow.
         resp1 = client.post("/api/queue/force-publish-next")
-        after_call = datetime.now(timezone.utc)
         assert resp1.status_code == 200
         d1 = resp1.json()
         assert d1["count"] == 1
         assert d1["processed"][0]["clip_id"] == "api-force-15"
         assert d1["processed"][0]["status"] == "published"
         assert not v15.exists()
-        assert d1["state"]["daily_cap_override_date"] == local_today_str
-        assert d1["state"]["daily_cap_reached"] is False
+        assert d1["state"]["daily_cap_bonus_today"] == 1
+        assert d1["state"]["daily_cap_reached"] is True
         assert d1["state"]["published_today"] == 15
-        next_dt = datetime.fromisoformat(d1["state"]["next_scheduled_at"])
-        assert before_call + timedelta(minutes=29) <= next_dt <= after_call + timedelta(minutes=121)
+        next_dt = datetime.fromisoformat(d1["state"]["next_scheduled_at"]).astimezone()
+        assert next_dt.date().isoformat() == local_tomorrow_str
 
-        # 2. Second forced publish encounters platform 429 quota stop -> keeps clip 16 intact & pauses queue.
+        # Automatic process_queue later today must respect the consumed +1 bonus cap and leave clip 16 pending.
+        auto_after_force = client.post("/api/queue/process", json={"max_items": 1, "dry_run": False})
+        assert auto_after_force.status_code == 200
+        assert auto_after_force.json()["count"] == 0
+
+        # 2. Second forced publish encounters platform 429 quota stop -> keeps clip 16 intact, pauses queue,
+        # and does NOT increment daily_cap_bonus_today.
         mode["quota_stop"] = True
         resp2 = client.post("/api/queue/force-publish-next")
         assert resp2.status_code == 200
@@ -2163,6 +2169,7 @@ def test_api_force_publish_next_endpoint_cap_override_drip_and_quota_pause(
         assert d2["processed"][0]["job_id"] == c16.job_id
         assert d2["processed"][0]["status"] == "partial"
         assert d2["state"]["publish_paused"] is True
+        assert d2["state"]["daily_cap_bonus_today"] == 1
         assert v16.is_file()
 
         # 3. Calling force-publish-next while already quota-paused returns HTTP 409.
@@ -2692,3 +2699,150 @@ def test_queue_priority_order_and_platform_health_endpoint(tmp_path: Path, monke
         h4 = client.get("/api/platform-health?refresh=true").json()
         assert h4["cached"] is False
         assert health_calls == {"pri": 2, "sec": 2}
+
+
+def test_batch1_startup_crash_recovery_retry_409_and_queue_total_header(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    settings = _make_settings(tmp_path)
+    jobs_dir = settings.DATA_DIR / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    for jid, st_val in (("job_crash_run", "running"), ("job_crash_q", "queued"), ("job_ok", "completed")):
+        job_obj = PipelineJobStatus(job_id=jid, source="vod.mp4", stage="select", status=st_val)
+        (jobs_dir / f"{jid}.json").write_text(job_obj.model_dump_json(), encoding="utf-8")
+
+    app = create_app(settings)
+    svc = app.state.service
+    monkeypatch.setattr(svc, "_source_worker_loop", lambda: None)
+    monkeypatch.setattr(svc, "_scheduler_worker_loop", lambda *a: None)
+
+    # Persisted running/queued jobs must be reconciled to failed on startup.
+    for crashed_id in ("job_crash_run", "job_crash_q"):
+        rec = svc.get_job(crashed_id)
+        assert rec is not None
+        assert rec.status == "failed"
+        assert rec.error == "Interrupted by server restart"
+        reloaded = PipelineJobStatus.model_validate_json((jobs_dir / f"{crashed_id}.json").read_text(encoding="utf-8"))
+        assert reloaded.status == "failed"
+    assert svc.get_job("job_ok").status == "completed"  # type: ignore[union-attr]
+
+    # Seed processing item + 6 total active queue items (limit test + 409 retry guard + startup pub recovery)
+    proc_item = svc.queue.enqueue(clip_id="crash-proc", video_path=str(settings.OUTPUT_DIR / "p.mp4"), caption="p")
+    assert svc.queue.claim_next_due() is not None
+    for idx in range(5):
+        svc.queue.enqueue(clip_id=f"extra-{idx}", video_path=str(settings.OUTPUT_DIR / f"e_{idx}.mp4"), caption="e")
+
+    # Pre-lifespan: retrying an active 'processing' item returns HTTP 409 Conflict.
+    raw_retry = TestClient(app)
+    resp_409 = raw_retry.post(f"/api/queue/{proc_item.job_id}/retry")
+    assert resp_409.status_code == 409
+
+    # Test X-Total-Count header + lifespan start_background_workers reconciling processing -> retry.
+    with TestClient(app) as client:
+        q_resp = client.get("/api/queue?active_only=true&limit=2")
+        assert q_resp.status_code == 200
+        assert len(q_resp.json()) == 2
+        assert q_resp.headers.get("X-Total-Count") == "6"
+
+        reconciled = svc.queue.get(proc_item.job_id)
+        assert reconciled is not None and reconciled.status == "retry"
+
+        retry_ok = client.post(f"/api/queue/{proc_item.job_id}/retry")
+        assert retry_ok.status_code == 200
+        assert retry_ok.json()["status"] == "pending"
+
+        js_src = client.get("/static/app.js").text
+        assert "Promise.allSettled(initialLoads)" in js_src
+        assert "/api/queue?active_only=true&limit=500" in js_src
+        assert "X-Total-Count" in js_src
+        assert "daily_cap_bonus_today" in js_src
+        assert "catch (err)" in js_src
+
+
+def test_per_clip_temp_intermediates_cleaned_after_render(tmp_path: Path, monkeypatch) -> None:
+    from app.service import PipelineService
+
+    settings = _make_settings(tmp_path).model_copy(update={"DRY_RUN": True, "PREFER_QSV": False})
+    svc = PipelineService(settings)
+
+    def fake_ingest(source: str, work_dir: Path, *, settings=None) -> AudioIngestResult:
+        audio = work_dir / "ingest_audio.mp3"
+        audio.parent.mkdir(parents=True, exist_ok=True)
+        audio.write_bytes(b"ID3")
+        return AudioIngestResult(source=source, is_remote=False, audio_path=audio, duration=90.0, title="VOD")
+
+    tx = TranscriptResult(
+        language="en",
+        duration=90.0,
+        text="Clip one words",
+        segments=[TranscriptSegment(id=0, start=0.0, end=50.0, text="Clip one words")],
+        words=[TranscriptWord(word="Clip", start=1.0, end=1.5)],
+    )
+
+    def fake_select(*a, **kw):
+        return [
+            ClipCandidate(
+                clip_id="clip_01",
+                title="Test Clip",
+                hook="Hook",
+                start=0.0,
+                end=40.0,
+                duration=40.0,
+                viral_score=88.0,
+                reason="Peak",
+            )
+        ]
+
+    created_raws: list[Path] = []
+    created_aligns: list[Path] = []
+
+    def fake_download(source, start, end, output_path: Path, *, settings=None) -> Path:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"raw-bytes")
+        created_raws.append(output_path)
+        # Simulate sibling align audio & partial yt-dlp temp artifacts created during clip pass
+        align = output_path.parent / f"{output_path.stem}_align.mp3"
+        align.write_bytes(b"align-mp3")
+        created_aligns.append(align)
+        part_tmp = output_path.parent / f"{output_path.stem}.mp4.part"
+        part_tmp.write_bytes(b"part")
+        return output_path
+
+    def fake_render(input_path, output_path: Path, framing_decisions, ass_path=None, **kwargs) -> RenderResult:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"rendered-mp4")
+        return RenderResult(
+            clip_id=str(kwargs.get("clip_id") or output_path.stem),
+            output_path=str(output_path),
+            ass_path=str(ass_path) if ass_path else None,
+            width=1080,
+            height=1920,
+            duration=40.0,
+            encoder_used="libx264",
+            framing_mode="full_screen",
+            preview_frames=[],
+        )
+
+    def fake_ass(words, s, e, p: Path, framing_mode: str = "full_screen") -> Path:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("[Script Info]\n", encoding="utf-8")
+        return p
+
+    monkeypatch.setattr("app.service.ingest_audio", fake_ingest)
+    monkeypatch.setattr("app.service.transcribe_audio", lambda *a, **kw: tx)
+    monkeypatch.setattr("app.service.select_viral_clips", fake_select)
+    monkeypatch.setattr("app.service.download_clip_section", fake_download)
+    monkeypatch.setattr(
+        "app.service.analyze_framing",
+        lambda *a, **kw: [FramingDecision(start=0.0, end=40.0, mode="full_screen")],
+    )
+    monkeypatch.setattr("app.service.generate_ass_subtitles", fake_ass)
+    monkeypatch.setattr("app.service.render_vertical_clip", fake_render)
+
+    job = svc.create_job(PipelineRequest(source="vod.mp4", max_clips=1, dry_run=True))
+    completed = svc.run_job(job.job_id)
+    assert completed.status == "completed"
+    assert created_raws and not created_raws[0].exists()
+    assert created_aligns and not created_aligns[0].exists()
+    assert not list((settings.TEMP_DIR / job.job_id).glob("*_raw*"))

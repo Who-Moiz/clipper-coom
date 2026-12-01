@@ -388,10 +388,23 @@ class PipelineService:
     def _load_persisted_jobs(self) -> None:
         if not self._jobs_dir.is_dir():
             return
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
         for path in sorted(self._jobs_dir.glob("job_*.json")):
             try:
                 job = PipelineJobStatus.model_validate_json(path.read_text(encoding="utf-8"))
-                self._jobs[job.job_id] = job
+                if job.status in {"running", "queued"}:
+                    job = job.model_copy(
+                        update={
+                            "status": "failed",
+                            "error": "Interrupted by server restart",
+                            "logs": [*job.logs, f"[{ts}] Interrupted by server restart"],
+                            "updated_at": _utc_iso(),
+                        }
+                    )
+                    self._save_job(job)
+                    logger.warning("Marked interrupted pipeline job %s as failed on startup.", job.job_id)
+                else:
+                    self._jobs[job.job_id] = job
             except Exception as exc:
                 logger.warning("Failed to load persisted job %s: %s", path.name, exc)
 
@@ -399,7 +412,17 @@ class PipelineService:
         with self._lock:
             self._jobs[job.job_id] = job
             self._jobs_dir.mkdir(parents=True, exist_ok=True)
-            self._job_file(job.job_id).write_text(job.model_dump_json(indent=2), encoding="utf-8")
+            target = self._job_file(job.job_id)
+            tmp_path = target.with_name(f".{target.stem}.{uuid4().hex[:8]}.tmp")
+            try:
+                tmp_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+                tmp_path.replace(target)
+            finally:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _append_log(self, job_id: str, message: str, *, stage: str | None = None, status: str | None = None) -> None:
         timestamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
@@ -684,8 +707,10 @@ class PipelineService:
                     self._append_log(job_id, dup_msg)
                     continue
                 raw_section_path = work_dir / f"{cand.clip_id}_raw.mp4"
+                align_audio_path = work_dir / f"{raw_section_path.stem}_align.mp3"
                 output_mp4 = job_settings.OUTPUT_DIR / f"{cand.clip_id}.mp4"
                 ass_path = job_settings.OUTPUT_DIR / f"{cand.clip_id}.ass"
+                enqueued_ok = False
                 try:
                     self._append_log(
                         job_id,
@@ -758,6 +783,7 @@ class PipelineService:
                         platforms=target_platforms,
                         dry_run=job.dry_run,
                     )
+                    enqueued_ok = True
                     publish_items.append(queued_item)
                     self._update_job(job_id, publish_jobs=list(publish_items))
                     self._append_log(
@@ -776,9 +802,16 @@ class PipelineService:
                     logger.warning("Job %s %s", job_id, warn_msg)
                     self._append_warning(job_id, warn_msg)
                     self._append_log(job_id, warn_msg)
-                    raw_section_path.unlink(missing_ok=True)
-                    if output_mp4.is_file() and output_mp4.stat().st_size == 0:
+                    if not enqueued_ok:
                         output_mp4.unlink(missing_ok=True)
+                        ass_path.unlink(missing_ok=True)
+                finally:
+                    raw_section_path.unlink(missing_ok=True)
+                    align_audio_path.unlink(missing_ok=True)
+                    if work_dir.is_dir():
+                        for leftover in work_dir.glob(f"{cand.clip_id}_raw*"):
+                            if leftover.is_file():
+                                leftover.unlink(missing_ok=True)
 
             if not rendered_clips and last_clip_error is not None:
                 raise last_clip_error
@@ -826,6 +859,7 @@ class PipelineService:
             logger.exception("Pipeline job %s failed", job_id)
             self._update_job(job_id, status="failed", error=str(exc))
             self._append_log(job_id, f"Pipeline failed: {exc}", status="failed")
+            self._cleanup_pipeline_source_for_job(job_id, job_settings)
 
         return self.get_job(job_id)  # type: ignore[return-value]
 
@@ -921,6 +955,15 @@ class PipelineService:
             return self.queue.list_active_items(limit=limit)
         return self.queue.list_items(limit=limit, status=status)
 
+    def count_queue(
+        self,
+        *,
+        status: str | None = None,
+        active_only: bool = False,
+    ) -> int:
+        """Return exact total count of persistent publish queue items matching the filter."""
+        return self.queue.count_items(status=status, active_only=active_only)
+
     def list_published(self, *, include_dry_run: bool = False, limit: int = 200) -> list[PublishItem]:
         """List published clips (optionally including dry_run history)."""
         return self.queue.list_published_items(include_dry_run=include_dry_run, limit=limit)
@@ -983,18 +1026,14 @@ class PipelineService:
                 return job.job_id
         return None
 
-    def _maybe_cleanup_pipeline_source(
+    def _cleanup_pipeline_source_for_job(
         self,
-        item: PublishItem,
+        pipeline_job_id: str,
         settings: Settings,
     ) -> bool:
-        """Delete full-length downloaded/temp source media once every clip for its job is published."""
-        pipeline_job_id = item.pipeline_job_id or self._find_job_id_for_clip(item.clip_id)
-        if not pipeline_job_id:
-            return False
-
+        """Delete temporary/source media for completed or failed jobs once zero clips remain unfinished."""
         job = self.get_job(pipeline_job_id)
-        if job is None or job.source_cleaned_up or job.status != "completed":
+        if job is None or job.source_cleaned_up or job.status not in {"completed", "failed"}:
             return False
 
         total_count, unfinished_count = self.queue.count_unfinished_for_pipeline_job(pipeline_job_id)
@@ -1002,12 +1041,16 @@ class PipelineService:
             if unfinished_count > 0:
                 return False
         else:
-            # Fallback if queue items predate pipeline_job_id tracking
             clip_ids = [r.clip_id for r in job.rendered_clips]
-            if not clip_ids:
-                return False
-            by_clip = {q.clip_id: q for q in self.queue.list_items(limit=500)}
-            if any((by_clip.get(cid) is None or by_clip[cid].status != "published") for cid in clip_ids):
+            if clip_ids:
+                statuses = self.queue.list_clip_statuses()
+                if any((statuses.get(cid) is None or statuses[cid][0] != "published") for cid in clip_ids):
+                    if job.status != "failed" or any(
+                        statuses.get(cid) is not None and statuses[cid][0] not in {"published", "failed", "dry_run"}
+                        for cid in clip_ids
+                    ):
+                        return False
+            elif job.status != "failed":
                 return False
 
         removed_any = False
@@ -1017,7 +1060,7 @@ class PipelineService:
                 shutil.rmtree(work_dir)
                 removed_any = True
                 logger.info(
-                    "Deleted full-length source/temp directory %s after all clips published for job %s.",
+                    "Deleted full-length source/temp directory %s after all clips finished for job %s.",
                     work_dir,
                     pipeline_job_id,
                 )
@@ -1041,12 +1084,23 @@ class PipelineService:
         status_note = "removed" if removed_any else "already clean"
         self._append_log(
             pipeline_job_id,
-            f"All clips published; full-length temporary/source media cleaned up ({status_note}).",
+            f"All clips finished; full-length temporary/source media cleaned up ({status_note}).",
         )
         return True
 
+    def _maybe_cleanup_pipeline_source(
+        self,
+        item: PublishItem,
+        settings: Settings,
+    ) -> bool:
+        """Delete full-length downloaded/temp source media once every clip for its job is published."""
+        pipeline_job_id = item.pipeline_job_id or self._find_job_id_for_clip(item.clip_id)
+        if not pipeline_job_id:
+            return False
+        return self._cleanup_pipeline_source_for_job(pipeline_job_id, settings)
+
     def _cleanup_published_video(self, item: PublishItem, settings: Settings) -> bool:
-        """Delete local clip MP4 and trigger full-source cleanup when all platforms published."""
+        """Delete local clip MP4/ASS subtitles and trigger full-source cleanup when all platforms published."""
         if not settings.DELETE_AFTER_PUBLISH:
             return False
         if settings.DRY_RUN or item.dry_run:
@@ -1073,6 +1127,24 @@ class PipelineService:
             deleted_ok = True
         except OSError as exc:
             logger.warning("Failed to delete local clip file %s after publish: %s", video_path, exc)
+
+        ass_candidates: list[Path] = []
+        if item.clip_id:
+            ass_candidates.append(settings.OUTPUT_DIR / f"{item.clip_id}.ass")
+        if video_path.suffix:
+            ass_candidates.append(video_path.with_suffix(".ass"))
+        seen_ass: set[Path] = set()
+        for ass_path in ass_candidates:
+            resolved_ass = ass_path.resolve()
+            if resolved_ass in seen_ass:
+                continue
+            seen_ass.add(resolved_ass)
+            try:
+                if ass_path.exists():
+                    ass_path.unlink(missing_ok=True)
+                    logger.info("Deleted subtitle intermediate after full publish: %s", ass_path)
+            except OSError as exc:
+                logger.warning("Failed to delete subtitle file %s after publish: %s", ass_path, exc)
 
         self._maybe_cleanup_pipeline_source(item, settings)
         return deleted_ok
@@ -1170,14 +1242,6 @@ class PipelineService:
                     "No pending, retryable, or partial clips in the publish queue.",
                     status_code=409,
                 )
-
-            today_local_str = current_now.astimezone(tz).date().isoformat()
-            self.queue.set_daily_cap_override(
-                today_local_str,
-                now=current_now,
-                local_tz=tz,
-                max_per_day=effective_settings.PUBLISH_MAX_PER_DAY,
-            )
 
             with MultiPlatformPublisher(settings=effective_settings) as publisher:
                 processed = process_queue_batch(
@@ -1388,6 +1452,12 @@ class PipelineService:
 
     def start_background_workers(self, *, scheduler_interval_seconds: float = 60.0) -> None:
         """Start sequential link queue and drip publish scheduler threads cleanly."""
+        reconciled_pub = self.queue.reconcile_interrupted_publishes()
+        if reconciled_pub > 0:
+            logger.warning(
+                "Reconciled %d publish item(s) left in processing state from a prior shutdown.",
+                reconciled_pub,
+            )
         self.queue.reconcile_interrupted_sources()
         self._worker_stop_event.clear()
 
