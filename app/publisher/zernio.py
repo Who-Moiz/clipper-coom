@@ -264,26 +264,99 @@ def build_post_caption(
     return f"{base}\n\n{' '.join(hashtags)}"
 
 
+_MAX_POST_CONTENT_CHARS = 2150
+_MAX_YOUTUBE_TAGS_CHARS = 450
+_TERMINAL_PUBLISHED_STATUSES = frozenset({"published", "completed", "success", "succeeded"})
+_TERMINAL_FAILED_STATUSES = frozenset({"failed", "error", "rejected", "cancelled", "canceled"})
+
+
+def _cap_post_content(
+    content: str,
+    *,
+    priority_hashtags: list[str] | None = None,
+    max_chars: int = _MAX_POST_CONTENT_CHARS,
+) -> str:
+    """Truncate prose to *max_chars* on a word boundary while preserving priority hashtags."""
+    cleaned = content.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    lines = cleaned.splitlines()
+    preserved_tags: list[str] = []
+    seen_lower: set[str] = set()
+    for raw_tag in priority_hashtags or ():
+        tag = _sanitize_hashtag(str(raw_tag))
+        if tag is not None and tag.lower() not in seen_lower:
+            seen_lower.add(tag.lower())
+            preserved_tags.append(tag)
+    if not preserved_tags and lines:
+        for tok in lines[-1].split():
+            if tok.startswith("#"):
+                tag = _sanitize_hashtag(tok)
+                if tag is not None and tag.lower() not in seen_lower:
+                    seen_lower.add(tag.lower())
+                    preserved_tags.append(tag)
+
+    # Strip trailing pure-hashtag line so we can re-append bounded priority hashtags cleanly
+    if lines and all(tok.startswith("#") for tok in lines[-1].split() if tok):
+        prose = "\n".join(lines[:-1]).strip()
+    else:
+        prose = cleaned
+
+    chosen_tags: list[str] = []
+    tags_budget = min(400, max(0, max_chars // 3))
+    used_tag_chars = 0
+    for tag in preserved_tags:
+        needed = len(tag) + (1 if chosen_tags else 0)
+        if used_tag_chars + needed > tags_budget:
+            break
+        chosen_tags.append(tag)
+        used_tag_chars += needed
+
+    tag_block = " ".join(chosen_tags)
+    sep = "\n\n" if tag_block and prose else ""
+    prose_budget = max_chars - len(sep) - len(tag_block)
+    if prose_budget <= 10:
+        return (tag_block or cleaned)[:max_chars].strip()
+
+    if len(prose) > prose_budget:
+        cutoff = max(0, prose_budget - 3)
+        trimmed = prose[:cutoff].rstrip()
+        if " " in trimmed:
+            trimmed = trimmed.rsplit(" ", 1)[0].rstrip()
+        prose = f"{trimmed}..." if trimmed else prose[:prose_budget]
+
+    if tag_block and prose:
+        return f"{prose}\n\n{tag_block}"[:max_chars].strip()
+    return (prose or tag_block)[:max_chars].strip()
+
+
 def format_description_with_hashtags(item: PublishItem) -> str:
     """Build sanitized publish description including creator credit, game keywords, and hashtags."""
     base = sanitize_publish_text(item.description.strip() or item.caption.strip())
+    creator_clean = sanitize_publish_text(item.creator.strip()) if item.creator and item.creator.strip() else None
+    game_clean = sanitize_publish_text(item.game.strip()) if item.game and item.game.strip() else None
     credit_parts: list[str] = []
-    if item.creator and item.creator.strip() and item.creator.strip().lower() not in base.lower():
-        credit_parts.append(f"Creator: {item.creator.strip()}")
-    if item.game and item.game.strip() and item.game.strip().lower() not in base.lower():
-        credit_parts.append(f"Game: {item.game.strip()}")
+    if creator_clean and creator_clean.lower() not in base.lower():
+        credit_parts.append(f"Creator: {creator_clean}")
+    if game_clean and game_clean.lower() not in base.lower():
+        credit_parts.append(f"Game: {game_clean}")
     if credit_parts:
         base = f"{base}\n\n{' | '.join(credit_parts)}" if base else " | ".join(credit_parts)
     return build_post_caption(
         base,
-        creator=item.creator,
-        game=item.game,
+        creator=creator_clean,
+        game=game_clean,
         tags=item.tags,
     )
 
 
-def _collect_keyword_tags(item: PublishItem) -> list[str]:
-    """Collect deduplicated clean keyword strings (without leading #) for YouTube tags."""
+def _collect_keyword_tags(
+    item: PublishItem,
+    *,
+    max_total_chars: int = _MAX_YOUTUBE_TAGS_CHARS,
+) -> list[str]:
+    """Collect deduplicated keyword strings capped safely within YouTube's combined tag limit."""
     candidates: list[str] = []
     if item.tags:
         candidates.extend(str(t) for t in item.tags)
@@ -294,14 +367,20 @@ def _collect_keyword_tags(item: PublishItem) -> list[str]:
 
     cleaned_tags: list[str] = []
     seen_lower: set[str] = set()
+    used_chars = 0
     for raw in candidates:
-        cleaned = str(raw).lstrip("#").strip()
+        cleaned = sanitize_publish_text(str(raw).lstrip("#").strip()).lstrip("#").strip()
         if not cleaned:
             continue
         key = cleaned.lower()
-        if key not in seen_lower:
-            seen_lower.add(key)
-            cleaned_tags.append(cleaned)
+        if key in seen_lower:
+            continue
+        needed = len(cleaned) + (1 if cleaned_tags else 0)
+        if used_chars + needed > max_total_chars:
+            continue
+        seen_lower.add(key)
+        cleaned_tags.append(cleaned)
+        used_chars += needed
     return cleaned_tags
 
 
@@ -361,9 +440,104 @@ def _infer_title(item: PublishItem) -> str:
 def _build_post_content(item: PublishItem) -> str:
     title = _infer_title(item)[:100]
     formatted = format_description_with_hashtags(item)
-    if title and not formatted.startswith(title):
-        return f"{title}\n\n{formatted}".strip() if formatted else title
-    return formatted or title
+    combined = (
+        f"{title}\n\n{formatted}".strip()
+        if (title and not formatted.startswith(title) and formatted)
+        else (formatted or title)
+    )
+    priority_tags: list[str] = ["shorts"]
+    if item.game and item.game.strip():
+        priority_tags.append(sanitize_publish_text(item.game.strip()))
+    if item.creator and item.creator.strip():
+        priority_tags.append(sanitize_publish_text(item.creator.strip()))
+    if item.tags:
+        priority_tags.extend(str(t) for t in item.tags)
+    return _cap_post_content(combined, priority_hashtags=priority_tags)
+
+
+def _extract_post_platforms_map(post_obj: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    by_platform: dict[str, dict[str, Any]] = {}
+    raw_platform_entries = post_obj.get("platforms")
+    if isinstance(raw_platform_entries, list):
+        for entry in raw_platform_entries:
+            if isinstance(entry, dict) and entry.get("platform"):
+                by_platform[str(entry["platform"]).strip().lower()] = entry
+    elif isinstance(raw_platform_entries, dict):
+        for plat_k, entry in raw_platform_entries.items():
+            if isinstance(entry, dict):
+                by_platform[str(plat_k).strip().lower()] = entry
+    raw_pr_map = post_obj.get("platformResults")
+    if isinstance(raw_pr_map, dict):
+        for plat_k, entry in raw_pr_map.items():
+            if isinstance(entry, dict) and str(plat_k).strip().lower() not in by_platform:
+                by_platform[str(plat_k).strip().lower()] = entry
+    return by_platform
+
+
+def _interpret_zernio_platform_entry(
+    platform: str,
+    entry: dict[str, Any],
+    *,
+    post_obj: dict[str, Any],
+    post_id: str,
+    account_id: str | None = None,
+    public_url: str | None = None,
+    provider_label: str = "zernio",
+) -> dict[str, Any]:
+    """Normalize a Zernio platform post status into 'published', 'publishing', or 'failed'."""
+    has_error = bool(entry.get("error") or entry.get("errorMessage"))
+    raw_entry_status = str(entry.get("status") or "").strip().lower()
+    raw_post_status = str(post_obj.get("status") or "").strip().lower()
+    eff_status = raw_entry_status or raw_post_status
+
+    if has_error or eff_status in _TERMINAL_FAILED_STATUSES:
+        err_msg = str(
+            entry.get("error")
+            or entry.get("errorMessage")
+            or entry.get("message")
+            or post_obj.get("error")
+            or "Zernio platform publish failed"
+        )
+        raw_code = entry.get("statusCode") or entry.get("status_code") or entry.get("code")
+        entry_code = int(raw_code) if isinstance(raw_code, int) else None
+        halt_kind = classify_publish_halt_error(err_msg, status_code=entry_code)
+        is_halt = halt_kind is not None
+        return {
+            "provider": provider_label,
+            "status": "failed",
+            "error": err_msg,
+            "retryable": halt_kind == "quota" or (entry_code is not None and is_retryable_status(entry_code)),
+            "quota_error": is_halt,
+            "pause_kind": halt_kind,
+            "status_code": entry_code,
+            "platform": platform,
+            "post_id": post_id,
+            "account_id": account_id,
+        }
+
+    if eff_status in _TERMINAL_PUBLISHED_STATUSES:
+        return {
+            "provider": provider_label,
+            "status": "published",
+            "post_id": post_id,
+            "platform_post_id": entry.get("platformPostId"),
+            "platform_post_url": entry.get("platformPostUrl"),
+            "account_id": account_id,
+            "media_url": public_url,
+        }
+
+    # Non-terminal statuses ('pending', 'processing', 'uploading', 'scheduled') or missing confirmation
+    # stay 'publishing' until Zernio confirms terminal delivery via GET /v1/posts/{post_id}.
+    return {
+        "provider": provider_label,
+        "status": "publishing",
+        "post_id": post_id,
+        "remote_status": eff_status or "pending",
+        "platform_post_id": entry.get("platformPostId"),
+        "platform_post_url": entry.get("platformPostUrl"),
+        "account_id": account_id,
+        "media_url": public_url,
+    }
 
 
 def _extract_accounts_list(payload: Any) -> list[dict[str, Any]]:
@@ -585,6 +759,8 @@ class ZernioClient:
             diff = float(item.clip_end) - float(item.clip_start)
             if diff > 0:
                 clip_duration = diff
+        if clip_duration is None and item.duration is not None and float(item.duration) > 0:
+            clip_duration = float(item.duration)
 
         account_map = self._resolve_account_ids(target_platforms)
         public_url = self._upload_media(video_path)
@@ -600,60 +776,20 @@ class ZernioClient:
 
         post_obj = _extract_post_object(post_response)
         post_id = str(post_obj.get("_id") or post_obj.get("id") or f"{self.provider_label}_{item.job_id}")
-        raw_platform_entries = post_obj.get("platforms")
-        by_platform: dict[str, dict[str, Any]] = {}
-        if isinstance(raw_platform_entries, list):
-            for entry in raw_platform_entries:
-                if isinstance(entry, dict) and entry.get("platform"):
-                    by_platform[str(entry["platform"]).strip().lower()] = entry
-        elif isinstance(raw_platform_entries, dict):
-            for plat_k, entry in raw_platform_entries.items():
-                if isinstance(entry, dict):
-                    by_platform[str(plat_k).strip().lower()] = entry
-        raw_pr_map = post_obj.get("platformResults")
-        if isinstance(raw_pr_map, dict):
-            for plat_k, entry in raw_pr_map.items():
-                if isinstance(entry, dict) and str(plat_k).strip().lower() not in by_platform:
-                    by_platform[str(plat_k).strip().lower()] = entry
+        by_platform = _extract_post_platforms_map(post_obj)
 
         platform_results: dict[str, dict[str, Any]] = {}
         for platform in target_platforms:
             entry = by_platform.get(platform, {})
-            has_error = bool(entry.get("error") or entry.get("errorMessage"))
-            entry_status = str(entry.get("status") or ("failed" if has_error else "published")).strip().lower()
-            if entry_status in {"failed", "error", "rejected"} or has_error:
-                err_msg = str(
-                    entry.get("error")
-                    or entry.get("errorMessage")
-                    or entry.get("message")
-                    or "Zernio platform publish failed"
-                )
-                raw_code = entry.get("statusCode") or entry.get("status_code") or entry.get("code")
-                entry_code = int(raw_code) if isinstance(raw_code, int) else None
-                halt_kind = classify_publish_halt_error(err_msg, status_code=entry_code)
-                is_halt = halt_kind is not None
-                platform_results[platform] = {
-                    "provider": self.provider_label,
-                    "status": "failed",
-                    "error": err_msg,
-                    "retryable": halt_kind == "quota",
-                    "quota_error": is_halt,
-                    "pause_kind": halt_kind,
-                    "status_code": entry_code,
-                    "platform": platform,
-                    "post_id": post_id,
-                    "account_id": account_map[platform],
-                }
-            else:
-                platform_results[platform] = {
-                    "provider": self.provider_label,
-                    "status": "published",
-                    "post_id": post_id,
-                    "platform_post_id": entry.get("platformPostId"),
-                    "platform_post_url": entry.get("platformPostUrl"),
-                    "account_id": account_map[platform],
-                    "media_url": public_url,
-                }
+            platform_results[platform] = _interpret_zernio_platform_entry(
+                platform,
+                entry,
+                post_obj=post_obj,
+                post_id=post_id,
+                account_id=account_map[platform],
+                public_url=public_url,
+                provider_label=self.provider_label,
+            )
 
         return {
             "dry_run": False,
@@ -665,6 +801,80 @@ class ZernioClient:
             "platform_results": platform_results,
             "post_response": post_response,
         }
+
+    def get_post_status(self, post_id: str) -> dict[str, Any]:
+        """Fetch latest post delivery statuses from GET /v1/posts/{post_id}."""
+        clean_id = str(post_id or "").strip()
+        if not clean_id:
+            raise ZernioPublishError("Post ID is required to inspect status.", retryable=False)
+        if not self.api_key:
+            raise ZernioPublishError(
+                f"Zernio API key ({self.provider_label}) is required to inspect post status.",
+                retryable=False,
+            )
+
+        endpoint = _build_endpoint(self.settings.ZERNIO_API_URL, f"/posts/{clean_id}")
+        http = self._get_http_client()
+        try:
+            resp = http.get(endpoint, headers=self._headers(), timeout=self.timeout)
+        except httpx.RequestError as exc:
+            logger.warning("Zernio GET /posts/%s network error (%s): %s", clean_id, self.provider_label, exc)
+            raise ZernioPublishError(
+                f"Zernio status check network error: {exc}",
+                retryable=True,
+            ) from exc
+
+        if resp.status_code >= 400:
+            body_preview = resp.text[:400]
+            raise ZernioPublishError(
+                f"Zernio post status check failed with HTTP {resp.status_code}: {body_preview[:250]}",
+                retryable=is_retryable_status(resp.status_code),
+                status_code=resp.status_code,
+            )
+
+        try:
+            payload = resp.json() if resp.content else {}
+        except ValueError as exc:
+            raise ZernioPublishError(
+                f"Zernio GET /posts/{clean_id} returned invalid JSON: {exc}",
+                retryable=False,
+                status_code=resp.status_code,
+            ) from exc
+
+        post_obj = _extract_post_object(payload)
+        return {
+            "post_id": str(post_obj.get("_id") or post_obj.get("id") or clean_id),
+            "post_obj": post_obj,
+            "by_platform": _extract_post_platforms_map(post_obj),
+            "raw": payload,
+        }
+
+    def check_platforms_delivery(
+        self,
+        post_id: str,
+        platforms: list[str],
+        existing_results: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Query GET /v1/posts/{post_id} and re-interpret each target platform's delivery status."""
+        status_res = self.get_post_status(post_id)
+        post_obj = status_res["post_obj"]
+        by_platform = status_res["by_platform"]
+        resolved_post_id = status_res["post_id"]
+        prior = existing_results or {}
+        updated: dict[str, dict[str, Any]] = {}
+        for plat in platforms:
+            prev_entry = prior.get(plat, {})
+            entry = by_platform.get(plat, {})
+            updated[plat] = _interpret_zernio_platform_entry(
+                plat,
+                entry,
+                post_obj=post_obj,
+                post_id=resolved_post_id,
+                account_id=prev_entry.get("account_id"),
+                public_url=prev_entry.get("media_url"),
+                provider_label=str(prev_entry.get("provider") or self.provider_label),
+            )
+        return updated
 
     def _upload_media(self, video_path: Path) -> str:
         file_size = video_path.stat().st_size
@@ -728,12 +938,16 @@ class ZernioClient:
                 status_code=presign_resp.status_code,
             )
 
-        video_bytes = video_path.read_bytes()
+        def _iter_video_chunks(chunk_size: int = 1024 * 1024):
+            with video_path.open("rb") as handle:
+                while chunk := handle.read(chunk_size):
+                    yield chunk
+
         try:
             put_resp = http.put(
                 upload_url,
-                headers={"Content-Type": "video/mp4"},
-                content=video_bytes,
+                headers={"Content-Type": "video/mp4", "Content-Length": str(file_size)},
+                content=_iter_video_chunks(),
                 timeout=self.timeout,
             )
         except httpx.RequestError as exc:

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
 import mimetypes
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -41,6 +43,33 @@ def _get_service(request: Request) -> PipelineService:
     return request.app.state.service
 
 
+def _validate_source_input(source: str, settings: Settings) -> str:
+    """Validate that *source* is an HTTP(S) URL or a local file inside TEMP_DIR/uploads."""
+    cleaned = str(source or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="Source URL or local path cannot be empty")
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme in {"http", "https"}:
+        if not parsed.netloc:
+            raise HTTPException(status_code=400, detail="Invalid HTTP(S) URL: missing host")
+        return cleaned
+    if scheme and not (len(scheme) == 1 and scheme.isalpha() and len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise HTTPException(status_code=400, detail=f"Unsupported source URL scheme '{scheme}'")
+
+    resolved = Path(cleaned).expanduser().resolve()
+    allowed_roots = (
+        settings.TEMP_DIR.resolve(),
+        (settings.TEMP_DIR / "uploads").resolve(),
+    )
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise HTTPException(
+            status_code=400,
+            detail="Local source paths must reside inside configured TEMP_DIR or TEMP_DIR/uploads",
+        )
+    return str(resolved)
+
+
 def create_app(
     settings: Settings | None = None,
     service: PipelineService | None = None,
@@ -69,6 +98,30 @@ def create_app(
     )
     application.state.settings = resolved_settings
     application.state.service = service or PipelineService(resolved_settings)
+
+    @application.middleware("http")
+    async def enforce_admin_token(request: Request, call_next: Any) -> Response:
+        svc = getattr(request.app.state, "service", None)
+        configured_token = (
+            svc.settings.ADMIN_TOKEN.strip()
+            if svc is not None
+            else resolved_settings.ADMIN_TOKEN.strip()
+        )
+        if (
+            configured_token
+            and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+            and request.url.path.startswith("/api/")
+        ):
+            auth_header = str(request.headers.get("authorization") or "").strip()
+            bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+            x_admin = str(request.headers.get("x-admin-token") or "").strip()
+            presented = bearer or x_admin
+            if not presented or not hmac.compare_digest(
+                presented.encode("utf-8"),
+                configured_token.encode("utf-8"),
+            ):
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized: admin token required"})
+        return await call_next(request)
 
     if STATIC_DIR.is_dir():
         application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -142,11 +195,21 @@ def create_app(
         safe_name = f"{safe_stem}{suffix or '.mp4'}"
         dest = upload_dir / f"{uuid4().hex[:8]}_{safe_name}"
 
+        max_bytes = max(1, int(svc.settings.UPLOAD_MAX_BYTES))
         size_bytes = 0
-        with dest.open("wb") as handle:
-            while chunk := await file.read(1024 * 1024):
-                size_bytes += len(chunk)
-                handle.write(chunk)
+        try:
+            with dest.open("wb") as handle:
+                while chunk := await file.read(1024 * 1024):
+                    size_bytes += len(chunk)
+                    if size_bytes > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Upload exceeds maximum allowed size of {max_bytes} bytes",
+                        )
+                    handle.write(chunk)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
 
         return {
             "source": str(dest),
@@ -161,8 +224,10 @@ def create_app(
         request: Request,
     ) -> PipelineJobStatus:
         svc = _get_service(request)
+        validated_source = _validate_source_input(payload.source, svc.settings)
+        validated_payload = payload.model_copy(update={"source": validated_source})
         try:
-            job = svc.create_job(payload)
+            job = svc.create_job(validated_payload)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         background_tasks.add_task(svc.run_job, job.job_id)
@@ -205,7 +270,10 @@ def create_app(
         payload: SourceQueueSubmitRequest,
         request: Request,
     ) -> list[SourceQueueItem]:
-        return _get_service(request).enqueue_source_links(payload)
+        svc = _get_service(request)
+        validated_urls = [_validate_source_input(url, svc.settings) for url in payload.urls]
+        validated_payload = payload.model_copy(update={"urls": validated_urls})
+        return svc.enqueue_source_links(validated_payload)
 
     @application.post("/api/source-queue/clear-finished")
     @application.delete("/api/source-queue/finished")

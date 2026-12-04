@@ -1652,3 +1652,54 @@ def test_groq_proactive_tpm_budget_presplits_large_window() -> None:
 
     assert len(prompt_sizes) >= 2
     assert len(clips) >= 2
+
+
+def test_run_subprocess_timeout_kills_process_tree(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.pipeline import ingest
+
+    events: list[Any] = []
+
+    class _FakePopen:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            self.pid = 43210
+            self.returncode = None
+            self.alive = True
+            events.append(("popen", cmd, kwargs))
+
+        def poll(self) -> int | None:
+            return None if self.alive else -9
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            events.append(("communicate", timeout))
+            if self.alive:
+                raise subprocess.TimeoutExpired(cmd=["yt-dlp"], timeout=timeout or 0.0)
+            return ("", "")
+
+        def kill(self) -> None:
+            events.append(("kill", self.pid))
+            self.alive = False
+
+    def _fake_taskkill(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        events.append(("taskkill", cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(ingest.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(ingest.subprocess, "run", ingest._ORIG_SUBPROCESS_RUN)
+    orig_os_name = ingest.os.name
+    if orig_os_name == "nt":
+        # Intercept only the taskkill call while keeping run_subprocess on the Popen path.
+        killed: list[str] = []
+
+        def _fake_kill_tree(proc: Any) -> None:
+            killed.append(str(proc.pid))
+            _fake_taskkill(["taskkill", "/F", "/T", "/PID", str(proc.pid)])
+            proc.kill()
+
+        monkeypatch.setattr(ingest, "_kill_process_tree", _fake_kill_tree)
+
+    with pytest.raises(AudioIngestError, match="timed out after 30.0s"):
+        ingest.run_subprocess(["ffprobe", "-version"], AudioIngestError, "ffprobe probe", timeout=30.0)
+
+    assert any(ev[0] == "popen" for ev in events)
+    assert ("communicate", 30.0) in events
+    assert any(ev[0] == "kill" for ev in events)

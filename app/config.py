@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     OUTPUT_DIR: Path = Path("output")
     TEMP_DIR: Path = Path("temp")
     SQLITE_DB_PATH: Path = Path("data/opus.db")
+    ADMIN_TOKEN: str = ""
+    UPLOAD_MAX_BYTES: int = Field(default=512 * 1024 * 1024, ge=1024)
 
     MIN_CLIP_SECONDS: float = 35.0
     MAX_CLIP_SECONDS: float = 120.0

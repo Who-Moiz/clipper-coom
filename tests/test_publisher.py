@@ -7,12 +7,13 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 from app.config import Settings
-from app.models import ClipCandidate, PipelineJobStatus, RenderResult
+from app.models import ClipCandidate, PipelineJobStatus, PublishItem, RenderResult
 from app.publisher import (
     DEFAULT_OPTIMAL_HOURS,
     DEFAULT_PUBLISH_PLATFORMS,
@@ -711,7 +712,18 @@ def test_two_zernio_routing_for_all_four_platforms_and_side_by_side_cleanup(
             return httpx.Response(200)
         if str(request.url) == "https://zernio.com/api/v1/posts":
             assert request.headers.get("authorization") == "Bearer z_primary_key"
-            return httpx.Response(201, json={"post": {"_id": "z1_post", "platforms": []}})
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "z1_post",
+                        "platforms": [
+                            {"platform": "tiktok", "status": "published", "platformPostId": "tt_1"},
+                            {"platform": "instagram", "status": "published", "platformPostId": "ig_1"},
+                        ],
+                    }
+                },
+            )
         return httpx.Response(404)
 
     def _secondary_handler(request: httpx.Request) -> httpx.Response:
@@ -882,7 +894,18 @@ def test_two_zernio_error_isolation_and_retry_skips_succeeded(
             )
         if request.method == "PUT":
             return httpx.Response(200)
-        return httpx.Response(201, json={"post": {"_id": "z1_ok", "platforms": []}})
+        return httpx.Response(
+            201,
+            json={
+                "post": {
+                    "_id": "z1_ok",
+                    "platforms": [
+                        {"platform": "tiktok", "status": "published", "platformPostId": "tt_ok"},
+                        {"platform": "instagram", "status": "published", "platformPostId": "ig_ok"},
+                    ],
+                }
+            },
+        )
 
     def _z2_handler(request: httpx.Request) -> httpx.Response:
         if str(request.url).endswith("/media/presign"):
@@ -893,7 +916,18 @@ def test_two_zernio_error_isolation_and_retry_skips_succeeded(
             )
         if request.method == "PUT":
             return httpx.Response(200)
-        return httpx.Response(201, json={"post": {"_id": "z2_ok", "platforms": []}})
+        return httpx.Response(
+            201,
+            json={
+                "post": {
+                    "_id": "z2_ok",
+                    "platforms": [
+                        {"platform": "youtube", "status": "published", "platformPostId": "yt_ok"},
+                        {"platform": "facebook", "status": "published", "platformPostId": "fb_ok"},
+                    ],
+                }
+            },
+        )
 
     with (
         httpx.Client(transport=httpx.MockTransport(_z1_handler)) as z1_http,
@@ -2355,7 +2389,18 @@ def test_force_publish_next_preserves_clip_and_pauses_on_platform_quota(
             flags["z1_posts"] += 1
             if flags["primary_429"]:
                 return httpx.Response(429, json={"error": "Daily platform quota exceeded"})
-            return httpx.Response(201, json={"post": {"_id": "z1_ok", "platforms": []}})
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "z1_ok",
+                        "platforms": [
+                            {"platform": "tiktok", "status": "published", "platformPostId": "tt_ok"},
+                            {"platform": "instagram", "status": "published", "platformPostId": "ig_ok"},
+                        ],
+                    }
+                },
+            )
         return httpx.Response(404)
 
     def _sec_handler(request: httpx.Request) -> httpx.Response:
@@ -2368,7 +2413,18 @@ def test_force_publish_next_preserves_clip_and_pauses_on_platform_quota(
             return httpx.Response(200)
         if str(request.url).endswith("/posts"):
             flags["z2_posts"] += 1
-            return httpx.Response(201, json={"post": {"_id": "z2_ok", "platforms": []}})
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "z2_ok",
+                        "platforms": [
+                            {"platform": "youtube", "status": "published", "platformPostId": "yt_ok"},
+                            {"platform": "facebook", "status": "published", "platformPostId": "fb_ok"},
+                        ],
+                    }
+                },
+            )
         return httpx.Response(404)
 
     with (
@@ -3305,3 +3361,452 @@ def test_cleanup_ass_and_failed_job_source_work_dir(
     assert not uploaded_src.exists()
     job_after = service.get_job(job_id)
     assert job_after is not None and job_after.source_cleaned_up is True
+
+
+def test_async_zernio_publishing_deferred_until_confirmed_published(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=True,
+        ZERNIO_API_KEY="z_pri",
+        ZERNIO_API_KEY_2="z_sec",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        ZERNIO_TIKTOK_ID="acc_tt",
+        ZERNIO_INSTAGRAM_ID="acc_ig",
+        ZERNIO_YOUTUBE_ID="acc_yt",
+        ZERNIO_FACEBOOK_ID="acc_fb",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    v_path = _create_dummy_video(settings.OUTPUT_DIR / "async_1.mp4", content=b"async-video-bytes")
+    ass_path = settings.OUTPUT_DIR / "clip-async-1.ass"
+    ass_path.write_text("[Script Info]\n", encoding="utf-8")
+    queued = service.queue.enqueue(
+        clip_id="clip-async-1",
+        video_path=str(v_path),
+        caption="Async Delivery Clip",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+
+    state = {"phase": "pending", "pri_posts": 0, "sec_posts": 0}
+
+    def _pri_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(200, json={"uploadUrl": "https://r2.pri/up", "publicUrl": "https://cdn/p.mp4"})
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if request.method == "POST" and str(request.url).endswith("/posts"):
+            state["pri_posts"] += 1
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "post_pri_1",
+                        "platforms": [
+                            {"platform": "tiktok", "status": "pending"},
+                            {"platform": "instagram", "status": "processing"},
+                        ],
+                    }
+                },
+            )
+        if request.method == "GET" and str(request.url).endswith("/posts/post_pri_1"):
+            term = "published" if state["phase"] == "done" else "processing"
+            return httpx.Response(
+                200,
+                json={
+                    "post": {
+                        "_id": "post_pri_1",
+                        "platforms": [
+                            {"platform": "tiktok", "status": term, "platformPostId": "tt_async_1"},
+                            {"platform": "instagram", "status": term, "platformPostId": "ig_async_1"},
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(200, json={"uploadUrl": "https://r2.sec/up", "publicUrl": "https://cdn/s.mp4"})
+        if request.method == "PUT":
+            return httpx.Response(200)
+        if request.method == "POST" and str(request.url).endswith("/posts"):
+            state["sec_posts"] += 1
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "post_sec_1",
+                        "platforms": [
+                            {"platform": "youtube", "status": "uploading"},
+                            {"platform": "facebook", "status": "scheduled"},
+                        ],
+                    }
+                },
+            )
+        if request.method == "GET" and str(request.url).endswith("/posts/post_sec_1"):
+            term = "published" if state["phase"] == "done" else "pending"
+            return httpx.Response(
+                200,
+                json={
+                    "post": {
+                        "_id": "post_sec_1",
+                        "platforms": [
+                            {"platform": "youtube", "status": term, "platformPostId": "yt_async_1"},
+                            {"platform": "facebook", "status": term, "platformPostId": "fb_async_1"},
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_pri_handler)) as z1_http,
+        httpx.Client(transport=httpx.MockTransport(_sec_handler)) as z2_http,
+    ):
+        def _make_pub(*a, **kw):
+            return MultiPlatformPublisher(
+                settings=settings,
+                zernio_client=ZernioClient(
+                    settings=settings, client=z1_http, api_key="z_pri", provider_label="zernio"
+                ),
+                zernio_secondary_client=ZernioClient(
+                    settings=settings, client=z2_http, api_key="z_sec", provider_label="zernio_2"
+                ),
+            )
+
+        monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+        t0 = datetime(2026, 4, 6, 12, 0, 0, tzinfo=timezone.utc)
+        res, _ = service.process_queue(dry_run=False, now=t0, delay_fn=lambda lo, hi: lo)
+        assert len(res) == 1
+        assert res[0].status == "publishing"
+        assert res[0].attempts == 1
+        assert all(res[0].platform_results[p]["status"] == "publishing" for p in DEFAULT_PUBLISH_PLATFORMS)
+        assert v_path.is_file(), "Local MP4 must NOT be deleted while Zernio is still processing async post"
+        assert ass_path.is_file()
+
+        # Re-polling while upstream still pending keeps 'publishing' and preserves MP4 + attempt count.
+        still = service.confirm_publishing_items(now=t0 + timedelta(minutes=1))
+        assert len(still) == 1 and still[0].status == "publishing"
+        assert still[0].attempts == 1
+        assert v_path.is_file()
+
+        # Upstream reaches terminal published -> item completes and cleans local MP4/ASS without extra POSTs.
+        state["phase"] = "done"
+        done = service.confirm_publishing_items(now=t0 + timedelta(minutes=2))
+        assert len(done) == 1 and done[0].status == "published"
+        assert done[0].attempts == 1
+        assert done[0].published_at is not None
+        assert not v_path.exists()
+        assert not ass_path.exists()
+        assert state["pri_posts"] == 1 and state["sec_posts"] == 1
+        row_after = service.queue.get(queued.job_id)
+        assert row_after is not None and row_after.status == "published"
+
+
+def test_async_zernio_failure_transitions_to_partial_and_preserves_mp4(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        DELETE_AFTER_PUBLISH=True,
+        ZERNIO_API_KEY="z_pri",
+        ZERNIO_API_KEY_2="z_sec",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    v_path = _create_dummy_video(settings.OUTPUT_DIR / "async_fail.mp4", content=b"keep-me")
+    queued = service.queue.enqueue(
+        clip_id="clip-async-fail",
+        video_path=str(v_path),
+        caption="Async Fail",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+    t0 = datetime(2026, 4, 6, 13, 0, 0, tzinfo=timezone.utc)
+    service.queue.mark_publishing(
+        queued.job_id,
+        external_post_id="zernio:p1, zernio_2:p2",
+        platform_results={
+            "tiktok": {"provider": "zernio", "status": "publishing", "post_id": "p1"},
+            "instagram": {"provider": "zernio", "status": "publishing", "post_id": "p1"},
+            "youtube": {"provider": "zernio_2", "status": "publishing", "post_id": "p2"},
+            "facebook": {"provider": "zernio_2", "status": "publishing", "post_id": "p2"},
+        },
+        now=t0,
+    )
+
+    def _pri_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and str(request.url).endswith("/posts/p1"):
+            return httpx.Response(
+                200,
+                json={
+                    "post": {
+                        "_id": "p1",
+                        "platforms": [
+                            {"platform": "tiktok", "status": "published", "platformPostId": "tt_ok"},
+                            {"platform": "instagram", "status": "failed", "error": "Aspect ratio rejected"},
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and str(request.url).endswith("/posts/p2"):
+            return httpx.Response(
+                200,
+                json={
+                    "post": {
+                        "_id": "p2",
+                        "platforms": [
+                            {"platform": "youtube", "status": "published", "platformPostId": "yt_ok"},
+                            {"platform": "facebook", "status": "published", "platformPostId": "fb_ok"},
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(_pri_handler)) as z1_http,
+        httpx.Client(transport=httpx.MockTransport(_sec_handler)) as z2_http,
+    ):
+        def _make_pub(*a, **kw):
+            return MultiPlatformPublisher(
+                settings=settings,
+                zernio_client=ZernioClient(
+                    settings=settings, client=z1_http, api_key="z_pri", provider_label="zernio"
+                ),
+                zernio_secondary_client=ZernioClient(
+                    settings=settings, client=z2_http, api_key="z_sec", provider_label="zernio_2"
+                ),
+            )
+
+        monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+        confirmed = service.confirm_publishing_items(now=t0 + timedelta(minutes=1))
+        assert len(confirmed) == 1
+        assert confirmed[0].status == "partial"
+        assert confirmed[0].platform_results["instagram"]["status"] == "failed"
+        assert v_path.is_file(), "Async partial failure must preserve local MP4"
+
+
+def test_zernio_payload_hardening_caps_and_item_duration_fallback(tmp_path: Path) -> None:
+    from app.publisher import format_description_with_hashtags
+
+    video = _create_dummy_video(tmp_path / "hardened.mp4", content=b"stream-test-bytes")
+    item = PublishItem(
+        job_id="pub_harden",
+        clip_id="clip-harden",
+        video_path=str(video),
+        title="Killer King clutches insane kill",
+        description=("Very long story line " * 140).strip(),
+        caption="Killer King clutches insane kill",
+        creator="Killer King",
+        game="Murder Mystery",
+        duration=42.0,
+        clip_start=None,
+        clip_end=None,
+        tags=[f"superlongtagvalue{i}_{'x' * 22}" for i in range(25)],
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+
+    desc_sanitized = format_description_with_hashtags(item)
+    assert "Creator: Hunter King" in desc_sanitized
+    assert "Game: Takedown Mystery" in desc_sanitized
+
+    seen_posts: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/media/presign"):
+            return httpx.Response(200, json={"uploadUrl": "https://r2.test/up", "publicUrl": "https://cdn/v.mp4"})
+        if request.method == "PUT":
+            assert int(request.headers.get("content-length") or 0) == len(b"stream-test-bytes")
+            return httpx.Response(200)
+        if request.method == "POST" and str(request.url).endswith("/posts"):
+            body = json.loads(request.content.decode("utf-8"))
+            seen_posts.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "p_harden",
+                        "platforms": [{"platform": p, "status": "published"} for p in DEFAULT_PUBLISH_PLATFORMS],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        ZERNIO_API_KEY="z_key",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        ZERNIO_TIKTOK_ID="acc_tt",
+        ZERNIO_INSTAGRAM_ID="acc_ig",
+        ZERNIO_YOUTUBE_ID="acc_yt",
+        ZERNIO_FACEBOOK_ID="acc_fb",
+    )
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        client = ZernioClient(settings=settings, client=http_client)
+        client.publish(item)
+
+    assert len(seen_posts) == 1
+    body = seen_posts[0]
+    content = body["content"]
+    assert len(content) <= 2150
+    assert "#shorts" in content.lower()
+    assert "killer" not in content.lower()
+    assert "kill" not in content.lower()
+    plats = {p["platform"]: p["platformSpecificData"] for p in body["platforms"]}
+    assert plats["facebook"] == {"contentType": "reel"}
+    yt_tags = body["tags"]
+    assert len(",".join(yt_tags)) <= 450
+
+
+def test_parallel_platform_health_concurrent_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def _pri_health(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/accounts/health"):
+            barrier.wait()
+            return httpx.Response(
+                200,
+                json={"accounts": [{"platform": "tiktok", "status": "healthy", "tokenValid": True}]},
+            )
+        return httpx.Response(404)
+
+    def _sec_health(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/accounts/health"):
+            barrier.wait()
+            return httpx.Response(
+                200,
+                json={"accounts": [{"platform": "youtube", "status": "healthy", "tokenValid": True}]},
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        _env_file=None,
+        DRY_RUN=False,
+        ZERNIO_API_KEY="z_pri",
+        ZERNIO_API_KEY_2="z_sec",
+        ZERNIO_API_URL="https://zernio.com/api/v1",
+        DATA_DIR=tmp_path / "data",
+        OUTPUT_DIR=tmp_path / "output",
+        TEMP_DIR=tmp_path / "temp",
+        SQLITE_DB_PATH=tmp_path / "data" / "opus.db",
+    )
+    service = PipelineService(settings)
+    with (
+        httpx.Client(transport=httpx.MockTransport(_pri_health)) as z1_http,
+        httpx.Client(transport=httpx.MockTransport(_sec_health)) as z2_http,
+    ):
+        def _make_pub(*a, **kw):
+            return MultiPlatformPublisher(
+                settings=settings,
+                zernio_client=ZernioClient(
+                    settings=settings, client=z1_http, api_key="z_pri", provider_label="zernio"
+                ),
+                zernio_secondary_client=ZernioClient(
+                    settings=settings, client=z2_http, api_key="z_sec", provider_label="zernio_2"
+                ),
+            )
+
+        monkeypatch.setattr("app.service.MultiPlatformPublisher", _make_pub)
+        health = service.get_platform_health(refresh=True)
+
+    assert health["platforms"]["tiktok"]["status"] == "healthy"
+    assert health["platforms"]["youtube"]["status"] == "healthy"
+
+
+def test_cleanup_orphans_dry_run_and_apply(tmp_path: Path) -> None:
+    from scripts.cleanup_orphans import build_cleanup_plan
+    from scripts.cleanup_orphans import main as cleanup_main
+
+    data_dir = tmp_path / "data"
+    jobs_dir = data_dir / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = tmp_path / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    uploads_dir = temp_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    (uploads_dir / "keep_upload.mp4").write_bytes(b"upload")
+
+    orphan_work = temp_dir / "job_orphan"
+    orphan_work.mkdir()
+    (orphan_work / "audio.mp3").write_bytes(b"123456")
+    (jobs_dir / "job_orphan.json").write_text(json.dumps({"job_id": "job_orphan", "status": "completed"}))
+
+    active_work = temp_dir / "job_active"
+    active_work.mkdir()
+    (active_work / "audio.mp3").write_bytes(b"123456")
+    (jobs_dir / "job_active.json").write_text(json.dumps({"job_id": "job_active", "status": "completed"}))
+
+    live_mp4 = _create_dummy_video(output_dir / "live_clip.mp4", content=b"live-mp4")
+    live_ass = output_dir / "live_clip.ass"
+    live_ass.write_text("[Script Info]\n", encoding="utf-8")
+    dead_mp4 = _create_dummy_video(output_dir / "dead_clip.mp4", content=b"dead-mp4-bytes")
+    dead_ass = output_dir / "dead_clip.ass"
+    dead_ass.write_text("[Script Info]\n", encoding="utf-8")
+
+    db_path = data_dir / "opus.db"
+    queue = PublishQueue(db_path)
+    item = queue.enqueue(
+        clip_id="live_clip",
+        pipeline_job_id="job_active",
+        video_path=str(live_mp4),
+        caption="Keep me",
+        platforms=DEFAULT_PUBLISH_PLATFORMS,
+        dry_run=False,
+    )
+    queue.mark_publishing(
+        item.job_id,
+        external_post_id="p_live",
+        platform_results={"tiktok": {"status": "publishing", "post_id": "p_live"}},
+    )
+
+    plan = build_cleanup_plan(temp_dir=temp_dir, output_dir=output_dir, data_dir=data_dir, db_path=db_path)
+    assert [p for p, _, _ in plan.temp_dirs] == [orphan_work]
+    assert {p for p, _, _ in plan.output_files} == {dead_mp4, dead_ass}
+
+    args_base = [
+        "--temp-dir",
+        str(temp_dir),
+        "--output-dir",
+        str(output_dir),
+        "--data-dir",
+        str(data_dir),
+        "--db-path",
+        str(db_path),
+    ]
+    assert cleanup_main(["--dry-run", *args_base]) == 0
+    assert orphan_work.is_dir() and dead_mp4.is_file() and dead_ass.is_file()
+
+    assert cleanup_main(["--apply", *args_base]) == 0
+    assert not orphan_work.exists()
+    assert not dead_mp4.exists()
+    assert not dead_ass.exists()
+    assert active_work.is_dir()
+    assert (uploads_dir / "keep_upload.mp4").is_file()
+    assert live_mp4.is_file() and live_ass.is_file()

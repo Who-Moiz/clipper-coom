@@ -121,6 +121,11 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+function safeHttpUrl(rawUrl) {
+  const candidate = String(rawUrl ?? "").trim();
+  return /^https?:\/\//i.test(candidate) ? candidate : "";
+}
+
 function formatTimestamp(isoStr) {
   if (!isoStr) return "-";
   const dt = new Date(isoStr);
@@ -929,7 +934,7 @@ function renderPublishedPlatformCell(info) {
   }
   const st = info.status || "published";
   const postId = info.platform_post_id || info.post_id || "";
-  const postUrl = info.platform_post_url || "";
+  const postUrl = safeHttpUrl(info.platform_post_url);
   const idHtml = postUrl
     ? `<div><a class="platform-link" href="${escapeHtml(postUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(postId || "View Post")}</a></div>`
     : postId
@@ -1025,8 +1030,9 @@ function renderAnalyticsPlatformCell(info) {
   if (!info) {
     return '<span class="mono text-muted">-</span>';
   }
-  const viewsHtml = info.post_url
-    ? `<a class="platform-link stat-views" href="${escapeHtml(info.post_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(formatCompactNumber(info.views))} views</a>`
+  const safePostUrl = safeHttpUrl(info.post_url);
+  const viewsHtml = safePostUrl
+    ? `<a class="platform-link stat-views" href="${escapeHtml(safePostUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(formatCompactNumber(info.views))} views</a>`
     : `<span class="stat-views">${escapeHtml(formatCompactNumber(info.views))} views</span>`;
   return `
     <div class="stat-cell" title="Views: ${escapeHtml(info.views)} | Likes: ${escapeHtml(info.likes)} | Comments: ${escapeHtml(info.comments)} | Shares: ${escapeHtml(info.shares)}">

@@ -8,6 +8,7 @@ import re
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ from app.publisher import (
     clips_overlap,
     compute_optimal_posting_hours,
     compute_tomorrow_first_optimal_slot,
+    confirm_publishing_queue,
     process_queue_batch,
 )
 from app.publisher.optimizer import parse_timestamp_utc
@@ -416,7 +418,14 @@ class PipelineService:
             tmp_path = target.with_name(f".{target.stem}.{uuid4().hex[:8]}.tmp")
             try:
                 tmp_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
-                tmp_path.replace(target)
+                for attempt in range(5):
+                    try:
+                        tmp_path.replace(target)
+                        break
+                    except PermissionError:
+                        if attempt >= 4:
+                            raise
+                        time.sleep(0.015 * (attempt + 1))
             finally:
                 try:
                     if tmp_path.exists():
@@ -1168,6 +1177,47 @@ class PipelineService:
         )
         return list(analysis["top_hours"])
 
+    def _confirm_publishing_items_locked(
+        self,
+        publisher: MultiPlatformPublisher,
+        settings: Settings,
+        *,
+        max_items: int = 20,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> list[PublishItem]:
+        return confirm_publishing_queue(
+            self.queue,
+            publisher,
+            max_items=max_items,
+            max_per_day=settings.PUBLISH_MAX_PER_DAY,
+            adaptive_cap_enabled=settings.ADAPTIVE_CAP_ENABLED,
+            adaptive_cap_min_daily=settings.ADAPTIVE_CAP_MIN_DAILY,
+            now=now,
+            local_tz=local_tz,
+            on_item_processed=lambda item: self._cleanup_published_video(item, settings),
+        )
+
+    def confirm_publishing_items(
+        self,
+        *,
+        max_items: int = 20,
+        now: datetime | None = None,
+        local_tz: tzinfo | None = None,
+    ) -> list[PublishItem]:
+        """Confirm async Zernio 201 delivery status for 'publishing' rows before cleaning local MP4/ASS files."""
+        if self.settings.DRY_RUN or not self.queue.list_publishing_items(limit=1):
+            return []
+        with self._publish_lock:
+            with MultiPlatformPublisher(settings=self.settings) as publisher:
+                return self._confirm_publishing_items_locked(
+                    publisher,
+                    self.settings,
+                    max_items=max_items,
+                    now=now,
+                    local_tz=local_tz,
+                )
+
     def process_queue(
         self,
         max_items: int = 1,
@@ -1184,6 +1234,13 @@ class PipelineService:
         optimal_hours = self._resolve_scheduler_optimal_hours(local_tz=local_tz)
         with self._publish_lock:
             with MultiPlatformPublisher(settings=effective_settings) as publisher:
+                if not effective_dry_run and self.queue.list_publishing_items(limit=1):
+                    self._confirm_publishing_items_locked(
+                        publisher,
+                        effective_settings,
+                        now=now,
+                        local_tz=local_tz,
+                    )
                 processed = process_queue_batch(
                     self.queue,
                     publisher,
@@ -1365,6 +1422,11 @@ class PipelineService:
         if current_now.tzinfo is None:
             current_now = current_now.replace(tzinfo=timezone.utc)
         tz = local_tz if local_tz is not None else (datetime.now().astimezone().tzinfo or timezone.utc)
+        if not self.settings.DRY_RUN and self.queue.list_publishing_items(limit=1):
+            try:
+                self.confirm_publishing_items(now=current_now, local_tz=tz)
+            except Exception:
+                logger.exception("Async Zernio delivery confirmation failed during scheduler tick")
         pub_state = self.evaluate_daily_rollover(now=current_now, local_tz=tz, jitter_fn=jitter_fn)
         if pub_state.publish_paused:
             return []
@@ -1936,8 +1998,11 @@ class PipelineService:
 
         if remote_snapshot is None:
             with MultiPlatformPublisher(settings=self.settings) as publisher:
-                pri_health = publisher.zernio_client.get_accounts_health(timeout=15.0)
-                sec_health = publisher.zernio_secondary_client.get_accounts_health(timeout=15.0)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    pri_future = pool.submit(publisher.zernio_client.get_accounts_health, timeout=15.0)
+                    sec_future = pool.submit(publisher.zernio_secondary_client.get_accounts_health, timeout=15.0)
+                    pri_health = pri_future.result()
+                    sec_health = sec_future.result()
             remote_snapshot = {
                 "fetched_at": _utc_iso(),
                 "primary": pri_health,

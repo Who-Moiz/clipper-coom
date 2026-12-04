@@ -14,6 +14,7 @@ from app.publisher.router import (
     PRIMARY_ZERNIO_PLATFORMS,
     SECONDARY_ZERNIO_PLATFORMS,
     MultiPlatformPublisher,
+    confirm_publishing_queue,
     process_queue_batch,
 )
 from app.publisher.zernio import (
@@ -44,6 +45,7 @@ __all__ = [
     "compute_optimal_posting_hours",
     "compute_today_morning_peak_slot",
     "compute_tomorrow_first_optimal_slot",
+    "confirm_publishing_queue",
     "find_next_optimal_slot",
     "format_description_with_hashtags",
     "is_quota_error_message",

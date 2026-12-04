@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -462,10 +463,12 @@ def test_mocked_pipeline_lifecycle_and_queue_retry(tmp_path: Path, monkeypatch) 
 
 
 def test_real_ffmpeg_local_pipeline_dry_run(tmp_path: Path) -> None:
-    video_path = tmp_path / "input_vod.mp4"
+    settings = _make_settings(tmp_path)
+    uploads_dir = settings.TEMP_DIR / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    video_path = uploads_dir / "input_vod.mp4"
     _create_synthetic_video(video_path, duration=38.0)
 
-    settings = _make_settings(tmp_path)
     app = create_app(settings)
     with TestClient(app) as client:
         resp = client.post(
@@ -503,15 +506,15 @@ def test_auto_and_high_manual_clip_cap_requests(tmp_path: Path, monkeypatch) -> 
     app = create_app(_make_settings(tmp_path))
     monkeypatch.setattr(app.state.service, "run_job", lambda job_id: app.state.service.get_job(job_id))
     with TestClient(app) as client:
-        auto_resp = client.post("/api/jobs", json={"source": "vod.mp4", "max_clips": "auto"})
+        auto_resp = client.post("/api/jobs", json={"source": "https://example.com/vod.mp4", "max_clips": "auto"})
         assert auto_resp.status_code == 202
         assert auto_resp.json()["resolved_max_clips"] is None
 
-        manual_50_resp = client.post("/api/jobs", json={"source": "vod.mp4", "max_clips": 50})
+        manual_50_resp = client.post("/api/jobs", json={"source": "https://example.com/vod.mp4", "max_clips": 50})
         assert manual_50_resp.status_code == 202
         assert manual_50_resp.json()["resolved_max_clips"] == 50
 
-        manual_100_resp = client.post("/api/jobs", json={"source": "vod.mp4", "max_clips": 100})
+        manual_100_resp = client.post("/api/jobs", json={"source": "https://example.com/vod.mp4", "max_clips": 100})
         assert manual_100_resp.status_code == 202
         assert manual_100_resp.json()["resolved_max_clips"] == 100
 
@@ -2108,7 +2111,18 @@ def test_api_force_publish_next_endpoint_cap_override_drip_and_quota_pause(
                 return httpx.Response(200)
             if mode["quota_stop"]:
                 return httpx.Response(429, json={"error": "Daily limit reached on TikTok"})
-            return httpx.Response(201, json={"post": {"_id": "p_ok", "platforms": []}})
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "p_ok",
+                        "platforms": [
+                            {"platform": "tiktok", "status": "published", "platformPostId": "tt_ok"},
+                            {"platform": "instagram", "status": "published", "platformPostId": "ig_ok"},
+                        ],
+                    }
+                },
+            )
 
         def _sec(request: httpx.Request) -> httpx.Response:
             if str(request.url).endswith("/media/presign"):
@@ -2117,7 +2131,18 @@ def test_api_force_publish_next_endpoint_cap_override_drip_and_quota_pause(
                 )
             if request.method == "PUT":
                 return httpx.Response(200)
-            return httpx.Response(201, json={"post": {"_id": "s_ok", "platforms": []}})
+            return httpx.Response(
+                201,
+                json={
+                    "post": {
+                        "_id": "s_ok",
+                        "platforms": [
+                            {"platform": "youtube", "status": "published", "platformPostId": "yt_ok"},
+                            {"platform": "facebook", "status": "published", "platformPostId": "fb_ok"},
+                        ],
+                    }
+                },
+            )
 
         def _make_pub(*a, **kw):
             return MultiPlatformPublisher(
@@ -2846,3 +2871,76 @@ def test_per_clip_temp_intermediates_cleaned_after_render(tmp_path: Path, monkey
     assert created_raws and not created_raws[0].exists()
     assert created_aligns and not created_aligns[0].exists()
     assert not list((settings.TEMP_DIR / job.job_id).glob("*_raw*"))
+
+
+def test_vps_security_admin_token_upload_limit_and_path_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "ADMIN_TOKEN": "secret-vps-token",
+            "UPLOAD_MAX_BYTES": 1024,
+        }
+    )
+    app = create_app(settings)
+    monkeypatch.setattr(app.state.service, "run_job", lambda job_id: app.state.service.get_job(job_id))
+
+    with TestClient(app) as client:
+        # Read endpoints stay accessible; mutating /api/* routes require auth token.
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/queue").status_code == 200
+        assert client.post("/api/jobs", json={"source": "https://example.com/v.mp4"}).status_code == 401
+        assert client.post("/api/source-queue", json={"urls": ["https://example.com/v.mp4"]}).status_code == 401
+
+        auth_headers = {"Authorization": "Bearer secret-vps-token"}
+
+        # Outside local paths and dangerous schemes must be rejected cleanly with 400.
+        outside_file = tmp_path / "outside.mp4"
+        outside_file.write_bytes(b"mp4")
+        bad_local = client.post("/api/jobs", json={"source": str(outside_file)}, headers=auth_headers)
+        assert bad_local.status_code == 400
+        bad_scheme = client.post("/api/jobs", json={"source": "file:///etc/passwd"}, headers=auth_headers)
+        assert bad_scheme.status_code == 400
+        bad_sq = client.post("/api/source-queue", json={"urls": [str(outside_file)]}, headers=auth_headers)
+        assert bad_sq.status_code == 400
+
+        # Oversized upload returns 413 and deletes partial temp upload file.
+        big_resp = client.post(
+            "/api/upload",
+            files={"file": ("too_big.mp4", b"A" * 2048, "video/mp4")},
+            headers=auth_headers,
+        )
+        assert big_resp.status_code == 413
+        uploads_dir = settings.TEMP_DIR / "uploads"
+        assert not list(uploads_dir.glob("*too_big*"))
+
+        # Valid upload within UPLOAD_MAX_BYTES succeeds and is accepted by /api/jobs.
+        ok_upload = client.post(
+            "/api/upload",
+            files={"file": ("small.mp4", b"A" * 512, "video/mp4")},
+            headers={"X-Admin-Token": "secret-vps-token"},
+        )
+        assert ok_upload.status_code == 200
+        uploaded_source = ok_upload.json()["source"]
+        ok_job = client.post("/api/jobs", json={"source": uploaded_source}, headers=auth_headers)
+        assert ok_job.status_code == 202
+
+
+def test_frontend_safe_http_url_helper_rejects_non_http_schemes() -> None:
+    import subprocess
+
+    app_js = Path("app/static/app.js").read_text(encoding="utf-8")
+    assert "function safeHttpUrl(" in app_js
+    assert "safeHttpUrl(info.platform_post_url)" in app_js
+    assert "safeHttpUrl(info.post_url)" in app_js
+
+    node_script = (
+        app_js[app_js.index("function safeHttpUrl(") : app_js.index("\nfunction formatTimestamp(")]
+        + "\nif (safeHttpUrl('https://youtu.be/abc') !== 'https://youtu.be/abc') process.exit(1);"
+        + "\nif (safeHttpUrl('http://example.com/x') !== 'http://example.com/x') process.exit(1);"
+        + "\nif (safeHttpUrl('javascript:alert(1)') !== '') process.exit(1);"
+        + "\nif (safeHttpUrl('data:text/html,hi') !== '') process.exit(1);"
+    )
+    proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

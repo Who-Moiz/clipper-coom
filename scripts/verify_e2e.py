@@ -494,10 +494,26 @@ def run_fastapi_e2e_pipeline(
             if cfg_data.get("dry_run") is not True:
                 raise AssertionError(f"Expected config.dry_run=True, got {cfg_data}")
 
+            with smoke_video.open("rb") as fh:
+                upload_resp = client.post(
+                    "/api/upload",
+                    files={"file": (smoke_video.name, fh, "video/mp4")},
+                )
+            if upload_resp.status_code != 200:
+                raise AssertionError(f"POST /api/upload failed ({upload_resp.status_code}): {upload_resp.text}")
+            uploaded_source = upload_resp.json()["source"]
+            uploaded_path = Path(uploaded_source)
+            for src_sidecar, dst_sidecar in (
+                (Path(f"{smoke_video}.info.json"), Path(f"{uploaded_path}.info.json")),
+                (smoke_video.with_suffix(".info.json"), uploaded_path.with_suffix(".info.json")),
+            ):
+                if src_sidecar.is_file():
+                    dst_sidecar.write_text(src_sidecar.read_text(encoding="utf-8"), encoding="utf-8")
+
             submit_resp = client.post(
                 "/api/jobs",
                 json={
-                    "source": str(smoke_video),
+                    "source": uploaded_source,
                     "max_clips": 1,
                     "dry_run": True,
                     "prefer_qsv": prefer_qsv,

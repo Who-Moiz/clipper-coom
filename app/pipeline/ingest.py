@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import signal
 import subprocess
 from pathlib import Path
 from typing import Any, Literal
@@ -158,6 +160,37 @@ def canonical_source_key(source: str) -> str:
     return f"file:{resolved.lower()}"
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate *proc* and any descendant processes (e.g., yt-dlp -> ffmpeg) cleanly."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10.0,
+            )
+        elif hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception as exc:
+        logger.debug("Process-tree kill fallback for PID %s: %s", getattr(proc, "pid", "?"), exc)
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.communicate(timeout=5.0)
+    except Exception:
+        pass
+
+
 def run_subprocess(
     cmd: list[str],
     error_cls: type[RuntimeError],
@@ -165,21 +198,51 @@ def run_subprocess(
     *,
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run an external CLI command cleanly and raise *error_cls* on failure or timeout."""
-    kwargs: dict[str, Any] = {
-        "capture_output": True,
+    """Run an external CLI command cleanly with tree termination on timeout."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "check": False,
+        }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        try:
+            proc_res = subprocess.run(cmd, **kwargs)
+        except subprocess.TimeoutExpired as exc:
+            raise error_cls(f"{action} timed out after {timeout}s.") from exc
+        except FileNotFoundError as exc:
+            raise error_cls(f"{action} failed: executable '{cmd[0]}' not found.") from exc
+        except OSError as exc:
+            cmd_len = sum(len(str(arg)) + 1 for arg in cmd)
+            winerr = getattr(exc, "winerror", None)
+            diag = f" (winerror={winerr}, cmd_len={cmd_len})" if winerr else f" (cmd_len={cmd_len})"
+            raise error_cls(f"{action} failed to launch '{cmd[0]}'{diag}: {exc}") from exc
+        if proc_res.returncode != 0:
+            detail = (proc_res.stderr or proc_res.stdout or "").strip()
+            if len(detail) > 600:
+                detail = detail[-600:]
+            raise error_cls(f"{action} failed (exit {proc_res.returncode}): {detail or 'no output'}")
+        return proc_res
+
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
-        "check": False,
     }
-    if timeout is not None:
-        kwargs["timeout"] = timeout
+    if os.name == "nt":
+        create_new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if create_new_group:
+            popen_kwargs["creationflags"] = create_new_group
+    else:
+        popen_kwargs["start_new_session"] = True
 
     try:
-        proc = subprocess.run(cmd, **kwargs)
-    except subprocess.TimeoutExpired as exc:
-        raise error_cls(f"{action} timed out after {timeout}s.") from exc
+        child = subprocess.Popen(cmd, **popen_kwargs)
     except FileNotFoundError as exc:
         raise error_cls(f"{action} failed: executable '{cmd[0]}' not found.") from exc
     except OSError as exc:
@@ -188,6 +251,21 @@ def run_subprocess(
         diag = f" (winerror={winerr}, cmd_len={cmd_len})" if winerr else f" (cmd_len={cmd_len})"
         raise error_cls(f"{action} failed to launch '{cmd[0]}'{diag}: {exc}") from exc
 
+    try:
+        stdout, stderr = child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(child)
+        raise error_cls(f"{action} timed out after {timeout}s.") from exc
+    except Exception:
+        _kill_process_tree(child)
+        raise
+
+    proc = subprocess.CompletedProcess(
+        args=cmd,
+        returncode=int(child.returncode or 0),
+        stdout=stdout or "",
+        stderr=stderr or "",
+    )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         if len(detail) > 600:
@@ -208,7 +286,7 @@ def probe_media_info(media_path: Path, ffprobe_bin: str = "ffprobe") -> dict[str
         "json",
         str(media_path),
     ]
-    proc = run_subprocess(cmd, AudioIngestError, f"ffprobe inspect '{media_path.name}'")
+    proc = run_subprocess(cmd, AudioIngestError, f"ffprobe inspect '{media_path.name}'", timeout=30.0)
     try:
         data = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError as exc:
@@ -681,7 +759,7 @@ def _ingest_remote(
         ytdlp_bin=ytdlp_bin,
         audio_format=audio_format,
     )
-    proc = run_subprocess(cmd, AudioIngestError, "yt-dlp audio ingest")
+    proc = run_subprocess(cmd, AudioIngestError, "yt-dlp audio ingest", timeout=900.0)
 
     raw_info, info_json_path = _load_info_dict(work_dir, proc.stdout)
 
@@ -773,7 +851,7 @@ def _ingest_local(
         "64k",
         str(audio_path),
     ]
-    run_subprocess(cmd, AudioIngestError, f"ffmpeg audio extract from '{source_path.name}'")
+    run_subprocess(cmd, AudioIngestError, f"ffmpeg audio extract from '{source_path.name}'", timeout=900.0)
     if not audio_path.is_file() or audio_path.stat().st_size == 0:
         raise AudioIngestError(f"ffmpeg did not produce a valid audio file at '{audio_path}'.")
 

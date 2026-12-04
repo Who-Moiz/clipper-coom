@@ -83,7 +83,7 @@ def _split_audio_into_chunks(
             "64k",
             str(chunk_path),
         ]
-        run_subprocess(cmd, AudioTranscriptionError, f"ffmpeg split audio chunk {idx}")
+        run_subprocess(cmd, AudioTranscriptionError, f"ffmpeg split audio chunk {idx}", timeout=300.0)
         if not chunk_path.is_file() or chunk_path.stat().st_size == 0:
             raise AudioTranscriptionError(f"Generated empty audio chunk at '{chunk_path}'.")
         try:
@@ -503,7 +503,12 @@ def align_clip_with_groq(
             "64k",
             str(clip_audio_path),
         ]
-        run_subprocess(cmd, AudioTranscriptionError, f"ffmpeg extract clip audio '{clip_video_path.name}'")
+        run_subprocess(
+            cmd,
+            AudioTranscriptionError,
+            f"ffmpeg extract clip audio '{clip_video_path.name}'",
+            timeout=300.0,
+        )
         aligned = transcribe_audio(
             clip_audio_path,
             settings,

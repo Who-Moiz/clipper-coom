@@ -138,11 +138,14 @@ class MultiPlatformPublisher:
             if isinstance(v, dict)
         }
 
-        # Idempotent retry guard: never duplicate-publish a platform already marked published.
+        # Idempotent retry guard: never duplicate-publish a platform already published or in-flight upstream.
         pending_platforms = [
             p
             for p in requested
-            if not (not effective_dry_run and merged_results.get(p, {}).get("status") == "published")
+            if not (
+                not effective_dry_run
+                and merged_results.get(p, {}).get("status") in {"published", "publishing"}
+            )
         ]
 
         secondary_targets = [p for p in pending_platforms if p in SECONDARY_ZERNIO_PLATFORMS]
@@ -199,65 +202,157 @@ class MultiPlatformPublisher:
                 provider_responses=provider_responses,
             )
 
-        succeeded = [
-            p for p in requested if merged_results.get(p, {}).get("status") in {"published", "dry_run"}
-        ]
-        failed = [p for p in requested if merged_results.get(p, {}).get("status") == "failed"]
-        any_retryable = any(bool(merged_results.get(p, {}).get("retryable")) for p in failed)
-
-        quota_platforms: list[str] = []
-        halt_kinds: list[str] = []
-        for p in failed:
-            info = merged_results.get(p, {})
-            detected_kind = info.get("pause_kind") or classify_publish_halt_error(
-                str(info.get("error") or ""),
-                status_code=info.get("status_code"),
-            )
-            if bool(info.get("quota_error")) or detected_kind is not None:
-                quota_platforms.append(p)
-                halt_kinds.append(str(detected_kind or "quota"))
-        quota_hit = bool(quota_platforms)
-        pause_kind = "account_restricted" if "account_restricted" in halt_kinds else ("quota" if quota_hit else None)
-        paused_platform = ", ".join(quota_platforms) if quota_platforms else None
-        quota_reason = (
-            "; ".join(f"{p}: {merged_results[p].get('error')}" for p in quota_platforms)
-            if quota_platforms
-            else None
+        return _summarize_platform_outcomes(
+            requested=requested,
+            merged_results=merged_results,
+            effective_dry_run=effective_dry_run,
+            provider_responses=provider_responses,
         )
 
-        external_ids: list[str] = []
-        seen_ids: set[str] = set()
-        for p in succeeded:
-            pid = str(merged_results[p].get("post_id") or "").strip()
-            provider = str(merged_results[p].get("provider") or p)
-            label = f"{provider}:{pid}" if pid else ""
-            if label and label not in seen_ids:
-                seen_ids.add(label)
-                external_ids.append(label)
+    def confirm_item(self, item: PublishItem) -> dict[str, Any]:
+        """Poll GET /v1/posts/{post_id} for all 'publishing' platforms on *item* and summarize outcome."""
+        requested = [p.strip().lower() for p in (item.platforms or DEFAULT_PUBLISH_PLATFORMS) if p.strip()]
+        if not requested:
+            requested = list(DEFAULT_PUBLISH_PLATFORMS)
 
-        external_post_id = ", ".join(external_ids) if external_ids else None
-        error_summary = (
-            "; ".join(f"{p}: {merged_results[p].get('error')}" for p in failed) if failed else None
-        )
-
-        return {
-            "dry_run": effective_dry_run,
-            "external_post_id": external_post_id,
-            "platforms": requested,
-            "succeeded_platforms": succeeded,
-            "failed_platforms": failed,
-            "partial": bool(succeeded and failed),
-            "all_failed": bool(failed and not succeeded),
-            "retryable": any_retryable,
-            "quota_hit": quota_hit,
-            "pause_kind": pause_kind,
-            "quota_platforms": quota_platforms,
-            "paused_platform": paused_platform,
-            "quota_reason": quota_reason,
-            "error_summary": error_summary,
-            "platform_results": merged_results,
-            "providers": provider_responses,
+        merged_results: dict[str, dict[str, Any]] = {
+            str(k).strip().lower(): dict(v)
+            for k, v in (item.platform_results or {}).items()
+            if isinstance(v, dict)
         }
+
+        groups: dict[tuple[str, str], list[str]] = {}
+        for plat in requested:
+            info = merged_results.get(plat, {})
+            if str(info.get("status") or "").lower() != "publishing":
+                continue
+            post_id = str(info.get("post_id") or "").strip()
+            if not post_id:
+                continue
+            provider_label = str(
+                info.get("provider")
+                or (
+                    self.zernio_secondary_client.provider_label
+                    if plat in SECONDARY_ZERNIO_PLATFORMS
+                    else self.zernio_client.provider_label
+                )
+            )
+            groups.setdefault((provider_label, post_id), []).append(plat)
+
+        for (provider_label, post_id), plats in groups.items():
+            client = (
+                self.zernio_secondary_client
+                if provider_label == self.zernio_secondary_client.provider_label
+                else self.zernio_client
+            )
+            try:
+                checked = client.check_platforms_delivery(
+                    post_id,
+                    plats,
+                    existing_results=merged_results,
+                )
+                merged_results.update(checked)
+            except ZernioPublishError as exc:
+                if exc.retryable:
+                    logger.warning(
+                        "Transient error confirming Zernio post %s (%s): %s",
+                        post_id,
+                        provider_label,
+                        exc,
+                    )
+                    continue
+                halt_kind = exc.pause_kind or classify_publish_halt_error(str(exc), status_code=exc.status_code)
+                is_halt = bool(exc.is_quota_error or halt_kind is not None)
+                for plat in plats:
+                    prev = merged_results.get(plat, {})
+                    merged_results[plat] = {
+                        **prev,
+                        "provider": provider_label,
+                        "status": "failed",
+                        "error": str(exc),
+                        "retryable": halt_kind == "quota",
+                        "quota_error": is_halt,
+                        "pause_kind": halt_kind,
+                        "status_code": exc.status_code,
+                    }
+
+        return _summarize_platform_outcomes(
+            requested=requested,
+            merged_results=merged_results,
+            effective_dry_run=bool(self.settings.DRY_RUN or item.dry_run),
+            provider_responses={},
+        )
+
+
+def _summarize_platform_outcomes(
+    *,
+    requested: list[str],
+    merged_results: dict[str, dict[str, Any]],
+    effective_dry_run: bool,
+    provider_responses: dict[str, Any],
+) -> dict[str, Any]:
+    succeeded = [
+        p for p in requested if merged_results.get(p, {}).get("status") in {"published", "dry_run"}
+    ]
+    publishing = [p for p in requested if merged_results.get(p, {}).get("status") == "publishing"]
+    failed = [p for p in requested if merged_results.get(p, {}).get("status") == "failed"]
+    any_retryable = any(bool(merged_results.get(p, {}).get("retryable")) for p in failed)
+
+    quota_platforms: list[str] = []
+    halt_kinds: list[str] = []
+    for p in failed:
+        info = merged_results.get(p, {})
+        detected_kind = info.get("pause_kind") or classify_publish_halt_error(
+            str(info.get("error") or ""),
+            status_code=info.get("status_code"),
+        )
+        if bool(info.get("quota_error")) or detected_kind is not None:
+            quota_platforms.append(p)
+            halt_kinds.append(str(detected_kind or "quota"))
+    quota_hit = bool(quota_platforms)
+    pause_kind = "account_restricted" if "account_restricted" in halt_kinds else ("quota" if quota_hit else None)
+    paused_platform = ", ".join(quota_platforms) if quota_platforms else None
+    quota_reason = (
+        "; ".join(f"{p}: {merged_results[p].get('error')}" for p in quota_platforms)
+        if quota_platforms
+        else None
+    )
+
+    external_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for p in [*succeeded, *publishing]:
+        pid = str(merged_results.get(p, {}).get("post_id") or "").strip()
+        provider = str(merged_results.get(p, {}).get("provider") or p)
+        label = f"{provider}:{pid}" if pid else ""
+        if label and label not in seen_ids:
+            seen_ids.add(label)
+            external_ids.append(label)
+
+    external_post_id = ", ".join(external_ids) if external_ids else None
+    error_summary = (
+        "; ".join(f"{p}: {merged_results[p].get('error')}" for p in failed) if failed else None
+    )
+
+    return {
+        "dry_run": effective_dry_run,
+        "external_post_id": external_post_id,
+        "platforms": requested,
+        "succeeded_platforms": succeeded,
+        "publishing_platforms": publishing,
+        "failed_platforms": failed,
+        "still_publishing": bool(publishing),
+        "partial": bool((succeeded or publishing) and failed),
+        "all_failed": bool(failed and not succeeded and not publishing),
+        "retryable": any_retryable,
+        "quota_hit": quota_hit,
+        "pause_kind": pause_kind,
+        "quota_platforms": quota_platforms,
+        "paused_platform": paused_platform,
+        "quota_reason": quota_reason,
+        "error_summary": error_summary,
+        "platform_results": merged_results,
+        "providers": provider_responses,
+    }
 
 
 def _extract_result_quota_info(result: dict[str, Any]) -> tuple[bool, str | None, str, str | None]:
@@ -361,6 +456,167 @@ def _ensure_tomorrow_cap_schedule(
         )
     queue.schedule_daily_cap_wait(tomorrow_slot, now=current_now)
     return tomorrow_slot
+
+
+def apply_publish_outcome(
+    queue: PublishQueue,
+    item: PublishItem,
+    result: Any,
+    *,
+    current_now: datetime,
+    tz: tzinfo,
+    base_backoff_seconds: float = 5,
+    eff_max_per_day: int = 14,
+    eff_adaptive: bool = True,
+    eff_min_daily: int = 3,
+    increment_attempt: bool = True,
+) -> tuple[PublishItem, bool]:
+    """Persist a provider outcome dictionary onto *item* in SQLite and return ``(updated, quota_paused)``."""
+    quota_paused = False
+    if isinstance(result, dict):
+        quota_hit, paused_platform, quota_reason, halt_kind = _extract_result_quota_info(result)
+        if quota_hit:
+            updated, _ = queue.mark_quota_paused(
+                item.job_id,
+                error=quota_reason or str(result.get("error_summary") or "Daily publish quota reached"),
+                platform=paused_platform,
+                pause_kind=halt_kind or "quota",
+                platform_results=dict(result.get("platform_results") or {}),
+                external_post_id=result.get("external_post_id"),
+                dry_run=bool(result.get("dry_run", False)),
+                response_data=result,
+                now=current_now,
+                max_per_day=eff_max_per_day,
+                adaptive_cap_enabled=eff_adaptive,
+                min_daily_cap=eff_min_daily,
+                local_tz=tz,
+                increment_attempt=increment_attempt,
+            )
+            quota_paused = True
+            logger.warning(
+                "Publish halt (%s) on %s while processing %s (%s); publishing paused.",
+                halt_kind or "quota",
+                paused_platform or "unknown",
+                item.job_id,
+                quota_reason,
+            )
+        elif result.get("all_failed"):
+            updated = queue.mark_failed_or_retry(
+                item.job_id,
+                error=str(result.get("error_summary") or "All publish providers failed"),
+                retryable=bool(result.get("retryable", False)),
+                base_backoff_seconds=base_backoff_seconds,
+                now=current_now,
+                platform_results=result.get("platform_results"),
+                response_data=result,
+                increment_attempt=increment_attempt,
+            )
+        elif result.get("still_publishing"):
+            updated = queue.mark_publishing(
+                item.job_id,
+                external_post_id=result.get("external_post_id"),
+                platform_results=dict(result.get("platform_results") or {}),
+                response_data=result,
+                now=current_now,
+                error=result.get("error_summary"),
+                increment_attempt=increment_attempt,
+            )
+        elif result.get("partial"):
+            updated = queue.mark_partial(
+                item.job_id,
+                external_post_id=result.get("external_post_id"),
+                error=str(result.get("error_summary") or "Partial publish failure"),
+                platform_results=dict(result.get("platform_results") or {}),
+                dry_run=bool(result.get("dry_run", False)),
+                retryable=bool(result.get("retryable", False)),
+                base_backoff_seconds=base_backoff_seconds,
+                response_data=result,
+                now=current_now,
+                increment_attempt=increment_attempt,
+            )
+        else:
+            updated = queue.mark_succeeded(
+                item.job_id,
+                external_post_id=result.get("external_post_id") or result.get("post_id"),
+                dry_run=bool(result.get("dry_run", False)),
+                response_data=result,
+                platform_results=result.get("platform_results"),
+                now=current_now,
+                increment_attempt=increment_attempt,
+            )
+    else:
+        updated = queue.mark_succeeded(
+            item.job_id,
+            external_post_id=None,
+            dry_run=bool(item.dry_run),
+            now=current_now,
+            increment_attempt=increment_attempt,
+        )
+    return updated, quota_paused
+
+
+def confirm_publishing_queue(
+    queue: PublishQueue,
+    client: Any,
+    *,
+    max_items: int = 20,
+    max_per_day: int | None = None,
+    adaptive_cap_enabled: bool | None = None,
+    adaptive_cap_min_daily: int | None = None,
+    base_backoff_seconds: float = 5,
+    now: datetime | None = None,
+    local_tz: tzinfo | None = None,
+    on_item_processed: Callable[[PublishItem], Any] | None = None,
+) -> list[PublishItem]:
+    """Poll Zernio for terminal status of 'publishing' items before local media cleanup."""
+    if max_items <= 0 or not hasattr(client, "confirm_item"):
+        return []
+    pending = queue.list_publishing_items(limit=max_items)
+    if not pending:
+        return []
+
+    client_settings = getattr(client, "settings", None)
+    eff_max_per_day = int(
+        max_per_day if max_per_day is not None else getattr(client_settings, "PUBLISH_MAX_PER_DAY", 14)
+    )
+    eff_adaptive = (
+        bool(adaptive_cap_enabled)
+        if adaptive_cap_enabled is not None
+        else bool(getattr(client_settings, "ADAPTIVE_CAP_ENABLED", True))
+    )
+    eff_min_daily = int(
+        adaptive_cap_min_daily
+        if adaptive_cap_min_daily is not None
+        else getattr(client_settings, "ADAPTIVE_CAP_MIN_DAILY", 3)
+    )
+
+    current_now = now if now is not None else datetime.now(timezone.utc)
+    if current_now.tzinfo is None:
+        current_now = current_now.replace(tzinfo=timezone.utc)
+    tz = _resolve_local_tz(local_tz)
+
+    confirmed: list[PublishItem] = []
+    for item in pending:
+        try:
+            outcome = client.confirm_item(item)
+            updated, _ = apply_publish_outcome(
+                queue,
+                item,
+                outcome,
+                current_now=current_now,
+                tz=tz,
+                base_backoff_seconds=base_backoff_seconds,
+                eff_max_per_day=eff_max_per_day,
+                eff_adaptive=eff_adaptive,
+                eff_min_daily=eff_min_daily,
+                increment_attempt=False,
+            )
+            if on_item_processed is not None:
+                on_item_processed(updated)
+            confirmed.append(updated)
+        except Exception:
+            logger.exception("Failed confirming async delivery status for %s", item.job_id)
+    return confirmed
 
 
 def process_queue_batch(
@@ -512,72 +768,20 @@ def process_queue_batch(
     quota_paused = False
     try:
         result = client.publish(item)
-        if isinstance(result, dict):
-            quota_hit, paused_platform, quota_reason, halt_kind = _extract_result_quota_info(result)
-            if quota_hit:
-                updated, _ = queue.mark_quota_paused(
-                    item.job_id,
-                    error=quota_reason or str(result.get("error_summary") or "Daily publish quota reached"),
-                    platform=paused_platform,
-                    pause_kind=halt_kind or "quota",
-                    platform_results=dict(result.get("platform_results") or {}),
-                    external_post_id=result.get("external_post_id"),
-                    dry_run=bool(result.get("dry_run", False)),
-                    response_data=result,
-                    now=current_now,
-                    max_per_day=eff_max_per_day,
-                    adaptive_cap_enabled=eff_adaptive,
-                    min_daily_cap=eff_min_daily,
-                    local_tz=tz,
-                )
-                quota_paused = True
-                logger.warning(
-                    "Publish halt (%s) on %s while processing %s (%s); publishing paused.",
-                    halt_kind or "quota",
-                    paused_platform or "unknown",
-                    item.job_id,
-                    quota_reason,
-                )
-            elif result.get("all_failed"):
-                updated = queue.mark_failed_or_retry(
-                    item.job_id,
-                    error=str(result.get("error_summary") or "All publish providers failed"),
-                    retryable=bool(result.get("retryable", False)),
-                    base_backoff_seconds=base_backoff_seconds,
-                    now=current_now,
-                    platform_results=result.get("platform_results"),
-                    response_data=result,
-                )
-            elif result.get("partial"):
-                updated = queue.mark_partial(
-                    item.job_id,
-                    external_post_id=result.get("external_post_id"),
-                    error=str(result.get("error_summary") or "Partial publish failure"),
-                    platform_results=dict(result.get("platform_results") or {}),
-                    dry_run=bool(result.get("dry_run", False)),
-                    retryable=bool(result.get("retryable", False)),
-                    base_backoff_seconds=base_backoff_seconds,
-                    response_data=result,
-                    now=current_now,
-                )
-            else:
-                updated = queue.mark_succeeded(
-                    item.job_id,
-                    external_post_id=result.get("external_post_id") or result.get("post_id"),
-                    dry_run=bool(result.get("dry_run", False)),
-                    response_data=result,
-                    platform_results=result.get("platform_results"),
-                    now=current_now,
-                )
-        else:
-            updated = queue.mark_succeeded(
-                item.job_id,
-                external_post_id=None,
-                dry_run=bool(item.dry_run),
-                now=current_now,
-            )
+        updated, quota_paused = apply_publish_outcome(
+            queue,
+            item,
+            result,
+            current_now=current_now,
+            tz=tz,
+            base_backoff_seconds=base_backoff_seconds,
+            eff_max_per_day=eff_max_per_day,
+            eff_adaptive=eff_adaptive,
+            eff_min_daily=eff_min_daily,
+            increment_attempt=True,
+        )
 
-        if force and not quota_paused and not eff_dry_mode and updated.status == "published":
+        if force and not quota_paused and not eff_dry_mode and updated.status in {"published", "publishing"}:
             queue.grant_daily_cap_bonus(
                 now=current_now,
                 max_per_day=eff_max_per_day,
@@ -639,7 +843,7 @@ def process_queue_batch(
         on_item_processed(updated)
 
     should_schedule_next = not quota_paused and (
-        updated.status == "published" or (force and updated.status == "dry_run")
+        updated.status in {"published", "publishing"} or (force and updated.status == "dry_run")
     )
     if should_schedule_next:
         after_state = queue.get_publisher_state(max_per_day=eff_max_per_day, now=current_now, local_tz=tz)

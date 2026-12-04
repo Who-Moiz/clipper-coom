@@ -117,7 +117,7 @@ def download_clip_section(
             output_path=output_path,
             ytdlp_bin=ytdlp_bin,
         )
-        run_subprocess(cmd, ClipDownloadError, "yt-dlp download section")
+        run_subprocess(cmd, ClipDownloadError, "yt-dlp download section", timeout=300.0)
         if output_path.is_file() and output_path.stat().st_size > 0:
             return output_path
 
@@ -142,7 +142,7 @@ def download_clip_section(
         output_path=output_path,
         ffmpeg_bin=ffmpeg_bin,
     )
-    run_subprocess(cmd, ClipDownloadError, f"ffmpeg slice '{source_path.name}'")
+    run_subprocess(cmd, ClipDownloadError, f"ffmpeg slice '{source_path.name}'", timeout=300.0)
     if not output_path.is_file() or output_path.stat().st_size == 0:
         raise ClipDownloadError(f"ffmpeg failed to create output clip at '{output_path}'.")
     return output_path

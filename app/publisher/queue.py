@@ -652,7 +652,7 @@ class PublishQueue:
         if not normalized_key:
             return False
 
-        statuses = ("pending", "processing", "retry", "partial", "published")
+        statuses = ("pending", "processing", "publishing", "retry", "partial", "published")
         if not exclude_dry_run:
             statuses = (*statuses, "dry_run")
         placeholders = ", ".join("?" for _ in statuses)
@@ -727,7 +727,7 @@ class PublishQueue:
             """
             SELECT status, published_at, updated_at, platform_results_json
             FROM publish_queue
-            WHERE dry_run = 0 AND status IN ('published', 'partial', 'retry')
+            WHERE dry_run = 0 AND status IN ('published', 'partial', 'retry', 'publishing')
             """
         ).fetchall()
         count = 0
@@ -1636,6 +1636,89 @@ class PublishQueue:
             include_retries=True,
         )
 
+    def list_publishing_items(self, limit: int = 100) -> list[PublishItem]:
+        """List live items awaiting terminal async delivery confirmation from Zernio."""
+        if limit <= 0:
+            return []
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM publish_queue
+                WHERE status = 'publishing'
+                ORDER BY updated_at ASC, rowid ASC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [_row_to_item(row) for row in rows]
+
+    def mark_publishing(
+        self,
+        job_id: str,
+        *,
+        external_post_id: str | None,
+        platform_results: dict[str, dict[str, Any]],
+        response_data: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        error: str | None = None,
+        increment_attempt: bool = True,
+    ) -> PublishItem:
+        """Persist non-terminal async Zernio 201 delivery state without deleting local media."""
+        current_now = now if now is not None else _utc_now()
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        now_iso = _format_dt(current_now)
+        response_json = json.dumps(response_data) if response_data is not None else None
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown publish job_id: {job_id}")
+
+                new_attempts = int(row["attempts"]) + (1 if increment_attempt else 0)
+                merged_pr = json.loads(row["platform_results_json"]) if row["platform_results_json"] else {}
+                merged_pr.update(platform_results)
+                conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = 'publishing',
+                        attempts = ?,
+                        last_error = ?,
+                        external_post_id = COALESCE(?, external_post_id),
+                        dry_run = 0,
+                        platform_results_json = ?,
+                        response_json = COALESCE(?, response_json),
+                        next_retry_at = NULL,
+                        next_attempt_at = NULL,
+                        updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        new_attempts,
+                        error,
+                        external_post_id,
+                        json.dumps(merged_pr),
+                        response_json,
+                        now_iso,
+                        job_id,
+                    ),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                assert updated is not None
+                return _row_to_item(updated)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
     def mark_succeeded(
         self,
         job_id: str,
@@ -1644,6 +1727,7 @@ class PublishQueue:
         response_data: dict[str, Any] | None = None,
         platform_results: dict[str, dict[str, Any]] | None = None,
         now: datetime | None = None,
+        increment_attempt: bool = True,
     ) -> PublishItem:
         """Mark a job as published or dry_run completed."""
         current_now = now if now is not None else _utc_now()
@@ -1664,7 +1748,7 @@ class PublishQueue:
                 if row is None:
                     raise KeyError(f"Unknown publish job_id: {job_id}")
 
-                new_attempts = int(row["attempts"]) + 1
+                new_attempts = int(row["attempts"]) + (1 if increment_attempt else 0)
                 merged_pr = json.loads(row["platform_results_json"]) if row["platform_results_json"] else {}
                 if platform_results is not None:
                     merged_pr.update(platform_results)
@@ -1719,6 +1803,7 @@ class PublishQueue:
         base_backoff_seconds: float = 5,
         response_data: dict[str, Any] | None = None,
         now: datetime | None = None,
+        increment_attempt: bool = True,
     ) -> PublishItem:
         """Record partial multi-provider publish success alongside failed channel errors."""
         current_now = now if now is not None else _utc_now()
@@ -1737,10 +1822,10 @@ class PublishQueue:
                 if row is None:
                     raise KeyError(f"Unknown publish job_id: {job_id}")
 
-                new_attempts = int(row["attempts"]) + 1
+                new_attempts = int(row["attempts"]) + (1 if increment_attempt else 0)
                 max_attempts = int(row["max_attempts"])
                 if retryable and new_attempts < max_attempts:
-                    delay_seconds = max(0.0, float(base_backoff_seconds)) * (2 ** (new_attempts - 1))
+                    delay_seconds = max(0.0, float(base_backoff_seconds)) * (2 ** max(0, new_attempts - 1))
                     next_retry_iso: str | None = _format_dt(current_now + timedelta(seconds=delay_seconds))
                 else:
                     next_retry_iso = None
@@ -1803,6 +1888,7 @@ class PublishQueue:
         adaptive_cap_enabled: bool = True,
         min_daily_cap: int = 3,
         local_tz: tzinfo | None = None,
+        increment_attempt: bool = True,
     ) -> tuple[PublishItem, PublisherState]:
         """Park item safely as partial/retry, record pause_kind, and adapt daily cap on quota hits."""
         tz = _resolve_local_tz(local_tz)
@@ -1828,10 +1914,11 @@ class PublishQueue:
                     merged_pr.update(platform_results)
 
                 any_published = any(
-                    isinstance(v, dict) and v.get("status") == "published" for v in merged_pr.values()
+                    isinstance(v, dict) and v.get("status") in {"published", "publishing"}
+                    for v in merged_pr.values()
                 )
                 parked_status = "partial" if any_published else "retry"
-                new_attempts = int(row["attempts"]) + 1
+                new_attempts = int(row["attempts"]) + (1 if increment_attempt else 0)
 
                 conn.execute(
                     """
@@ -1960,6 +2047,7 @@ class PublishQueue:
         now: datetime | None = None,
         platform_results: dict[str, dict[str, Any]] | None = None,
         response_data: dict[str, Any] | None = None,
+        increment_attempt: bool = True,
     ) -> PublishItem:
         """Record a failure and either schedule an exponential-backoff retry or mark failed."""
         current_now = now if now is not None else _utc_now()
@@ -1978,7 +2066,7 @@ class PublishQueue:
                 if row is None:
                     raise KeyError(f"Unknown publish job_id: {job_id}")
 
-                new_attempts = int(row["attempts"]) + 1
+                new_attempts = int(row["attempts"]) + (1 if increment_attempt else 0)
                 max_attempts = int(row["max_attempts"])
 
                 if (not retryable) or (new_attempts >= max_attempts):
@@ -1986,7 +2074,7 @@ class PublishQueue:
                     next_retry_iso: str | None = None
                 else:
                     next_status = "retry"
-                    delay_seconds = max(0.0, float(base_backoff_seconds)) * (2 ** (new_attempts - 1))
+                    delay_seconds = max(0.0, float(base_backoff_seconds)) * (2 ** max(0, new_attempts - 1))
                     next_retry_iso = _format_dt(current_now + timedelta(seconds=delay_seconds))
 
                 merged_pr = json.loads(row["platform_results_json"]) if row["platform_results_json"] else {}
