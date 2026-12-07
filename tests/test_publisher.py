@@ -3810,3 +3810,104 @@ def test_cleanup_orphans_dry_run_and_apply(tmp_path: Path) -> None:
     assert active_work.is_dir()
     assert (uploads_dir / "keep_upload.mp4").is_file()
     assert live_mp4.is_file() and live_ass.is_file()
+
+
+def test_safety_gate_assesses_triggers_and_blocks_claim_next_due(tmp_path: Path) -> None:
+    from app.publisher import assess_clip_safety
+
+    safe_res = assess_clip_safety(
+        title="Insane Overtime Victory",
+        caption="Chat lost it on the final race!",
+        transcript="What a clean pass on the last lap!",
+        tags=["racing", "clutch"],
+    )
+    assert safe_res == {"safety_status": "safe", "safety_flags": []}
+
+    violence_res = assess_clip_safety(
+        title="Crazy Street Firefight",
+        transcript="Hold them at gunpoint while they started shooting and drew blood to kill.",
+    )
+    assert violence_res["safety_status"] == "needs_review"
+    assert any(f.startswith("violence:") for f in violence_res["safety_flags"])
+
+    drug_npc_res = assess_clip_safety(
+        title="Wild Scene with NPC at the club",
+        transcript="They brought cocaine and drugs around the strip club npc.",
+        tags=["coke"],
+    )
+    assert drug_npc_res["safety_status"] == "needs_review"
+    assert any(f.startswith("drugs:") for f in drug_npc_res["safety_flags"])
+    assert any(f.startswith("mature_npc:") for f in drug_npc_res["safety_flags"])
+
+    blocked_res = assess_clip_safety(
+        title="Banned Stream Clip",
+        transcript="Shooting NPC at strip club with cocaine while shouting fucking faggot!",
+    )
+    assert blocked_res["safety_status"] == "blocked"
+    assert any(f.startswith("hate_speech:") for f in blocked_res["safety_flags"])
+    assert any(f.startswith("profanity:") for f in blocked_res["safety_flags"])
+
+    # Verify DB migration handles older DB missing safety_status / safety_flags_json
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute(
+        """
+        CREATE TABLE publish_queue (
+            job_id TEXT PRIMARY KEY,
+            clip_id TEXT NOT NULL,
+            video_path TEXT NOT NULL,
+            caption TEXT NOT NULL,
+            creator TEXT,
+            game TEXT,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            platforms_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            last_error TEXT,
+            external_post_id TEXT,
+            dry_run INTEGER NOT NULL DEFAULT 1,
+            response_json TEXT,
+            next_retry_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    queue = PublishQueue(legacy_db)
+    t0 = datetime(2026, 4, 8, 10, 0, 0, tzinfo=timezone.utc)
+
+    # High-viral flagged clip queues as status='needs_review' and must NEVER be auto-claimed.
+    flagged_item = queue.enqueue(
+        clip_id="clip-unsafe",
+        video_path=str(tmp_path / "unsafe.mp4"),
+        caption="Gunpoint firefight",
+        viral_score=99.0,
+        safety_status="needs_review",
+        safety_flags=["violence:gunpoint", "violence:firefight"],
+        dry_run=False,
+    )
+    assert flagged_item.status == "needs_review"
+    assert flagged_item.safety_status == "needs_review"
+    assert "violence:gunpoint" in flagged_item.safety_flags
+
+    # Lower-viral safe clip queues as pending and is claimed ahead of flagged item.
+    safe_item = queue.enqueue(
+        clip_id="clip-safe",
+        video_path=str(tmp_path / "safe.mp4"),
+        caption="Clean drift finish",
+        viral_score=72.0,
+        dry_run=False,
+    )
+    assert safe_item.status == "pending"
+
+    claimed = queue.claim_next_due(now=t0, ignore_schedule=False)
+    assert claimed is not None and claimed.job_id == safe_item.job_id
+
+    # Remaining item is 'needs_review': neither normal nor ignore_schedule claim_next_due can claim it.
+    assert queue.claim_next_due(now=t0, ignore_schedule=False) is None
+    assert queue.claim_next_due(now=t0, ignore_schedule=True) is None
+    assert queue.has_actionable_items() is False

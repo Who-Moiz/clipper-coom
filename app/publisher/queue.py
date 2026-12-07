@@ -89,6 +89,13 @@ def _row_to_item(row: sqlite3.Row) -> PublishItem:
     raw_clip_end = row["clip_end"] if "clip_end" in keys else None
     raw_viral_score = row["viral_score"] if "viral_score" in keys else None
     raw_duration = row["duration"] if "duration" in keys else None
+    raw_safety_flags = row["safety_flags_json"] if "safety_flags_json" in keys else None
+    safety_flags = json.loads(raw_safety_flags) if raw_safety_flags else []
+    safety_status = (
+        str(row["safety_status"])
+        if "safety_status" in keys and row["safety_status"] is not None
+        else "safe"
+    )
     return PublishItem(
         job_id=row["job_id"],
         clip_id=row["clip_id"],
@@ -107,6 +114,8 @@ def _row_to_item(row: sqlite3.Row) -> PublishItem:
         tags=tags,
         platforms=platforms,
         status=row["status"],
+        safety_status=safety_status,
+        safety_flags=safety_flags,
         attempts=int(row["attempts"]),
         max_attempts=int(row["max_attempts"]),
         last_error=row["last_error"],
@@ -205,6 +214,8 @@ class PublishQueue:
                     tags_json TEXT NOT NULL DEFAULT '[]',
                     platforms_json TEXT NOT NULL DEFAULT '[]',
                     status TEXT NOT NULL DEFAULT 'pending',
+                    safety_status TEXT NOT NULL DEFAULT 'safe',
+                    safety_flags_json TEXT NOT NULL DEFAULT '[]',
                     attempts INTEGER NOT NULL DEFAULT 0,
                     max_attempts INTEGER NOT NULL DEFAULT 3,
                     last_error TEXT,
@@ -236,6 +247,8 @@ class PublishQueue:
                 ("duration", "REAL"),
                 ("next_attempt_at", "TEXT"),
                 ("published_at", "TEXT"),
+                ("safety_status", "TEXT NOT NULL DEFAULT 'safe'"),
+                ("safety_flags_json", "TEXT NOT NULL DEFAULT '[]'"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE publish_queue ADD COLUMN {col_name} {col_ddl};")
@@ -371,6 +384,9 @@ class PublishQueue:
         clip_end: float | None = None,
         viral_score: float = 0.0,
         duration: float | None = None,
+        safety_status: str = "safe",
+        safety_flags: Sequence[str] | None = None,
+        initial_status: str | None = None,
     ) -> PublishItem:
         """Persist a new publish item or return an existing item when deduplicating by clip_id."""
         if max_attempts < 1:
@@ -390,6 +406,13 @@ class PublishQueue:
         tags_list = list(tags or [])
         platforms_list = list(platforms or [])
         pr_dict = dict(platform_results or {})
+        clean_safety_status = str(safety_status or "safe").strip().lower() or "safe"
+        flags_list = [str(flag).strip() for flag in (safety_flags or ()) if str(flag).strip()]
+        eff_initial_status = (
+            str(initial_status).strip().lower()
+            if initial_status is not None and str(initial_status).strip()
+            else ("needs_review" if clean_safety_status in {"needs_review", "blocked"} else "pending")
+        )
 
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -417,12 +440,13 @@ class PublishQueue:
                     INSERT INTO publish_queue (
                         job_id, clip_id, pipeline_job_id, source_key, clip_start, clip_end,
                         viral_score, duration, video_path, title, description, caption, creator, game,
-                        tags_json, platforms_json, status, attempts, max_attempts,
+                        tags_json, platforms_json, status, safety_status, safety_flags_json,
+                        attempts, max_attempts,
                         last_error, external_post_id, dry_run, platform_results_json, response_json,
                         next_retry_at, next_attempt_at, published_at, created_at, updated_at
                     ) VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        'pending', 0, ?, NULL, NULL, ?, ?, NULL, ?, ?, NULL, ?, ?
+                        ?, ?, ?, 0, ?, NULL, NULL, ?, ?, NULL, ?, ?, NULL, ?, ?
                     )
                     """,
                     (
@@ -442,6 +466,9 @@ class PublishQueue:
                         game,
                         json.dumps(tags_list),
                         json.dumps(platforms_list),
+                        eff_initial_status,
+                        clean_safety_status,
+                        json.dumps(flags_list),
                         int(max_attempts),
                         1 if dry_run else 0,
                         json.dumps(pr_dict),
@@ -496,7 +523,7 @@ class PublishQueue:
             rows = conn.execute(
                 f"""
                 SELECT * FROM publish_queue
-                WHERE status NOT IN ('published', 'dry_run')
+                WHERE status NOT IN ('published', 'dry_run', 'rejected')
                 ORDER BY {_PRIORITY_ORDER_SQL}
                 LIMIT ?
                 """,
@@ -514,7 +541,7 @@ class PublishQueue:
                 ).fetchone()
             elif active_only:
                 row = conn.execute(
-                    "SELECT COUNT(*) AS c FROM publish_queue WHERE status NOT IN ('published', 'dry_run')"
+                    "SELECT COUNT(*) AS c FROM publish_queue WHERE status NOT IN ('published', 'dry_run', 'rejected')"
                 ).fetchone()
             else:
                 row = conn.execute("SELECT COUNT(*) AS c FROM publish_queue").fetchone()
@@ -628,7 +655,7 @@ class PublishQueue:
                 """
                 SELECT
                     COUNT(*) AS total_count,
-                    SUM(CASE WHEN status != 'published' THEN 1 ELSE 0 END) AS unfinished_count
+                    SUM(CASE WHEN status NOT IN ('published', 'rejected') THEN 1 ELSE 0 END) AS unfinished_count
                 FROM publish_queue
                 WHERE pipeline_job_id = ?
                 """,
@@ -652,7 +679,7 @@ class PublishQueue:
         if not normalized_key:
             return False
 
-        statuses = ("pending", "processing", "publishing", "retry", "partial", "published")
+        statuses = ("pending", "needs_review", "processing", "publishing", "retry", "partial", "published")
         if not exclude_dry_run:
             statuses = (*statuses, "dry_run")
         placeholders = ", ".join("?" for _ in statuses)
@@ -2173,6 +2200,156 @@ class PublishQueue:
                     "UPDATE publisher_state SET next_scheduled_at = NULL, updated_at = ? WHERE id = 1",
                     (now_iso,),
                 )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_item(updated) if updated is not None else None
+            except Exception:
+                if getattr(conn, "in_transaction", True):
+                    conn.execute("ROLLBACK")
+                raise
+
+    def mark_needs_review(
+        self,
+        job_id: str,
+        *,
+        safety_status: str,
+        safety_flags: Sequence[str],
+        now: datetime | None = None,
+    ) -> PublishItem | None:
+        """Move an unstarted pending item into 'needs_review' with recorded safety flags."""
+        current_now = _utc_now() if now is None else _to_utc(now)
+        now_iso = _format_dt(current_now)
+        clean_safety_status = str(safety_status or "needs_review").strip().lower() or "needs_review"
+        flags_json = json.dumps([str(f).strip() for f in safety_flags if str(f).strip()])
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = 'needs_review',
+                        safety_status = ?,
+                        safety_flags_json = ?,
+                        next_retry_at = NULL,
+                        next_attempt_at = NULL,
+                        updated_at = ?
+                    WHERE job_id = ? AND status = 'pending'
+                    """,
+                    (clean_safety_status, flags_json, now_iso, job_id),
+                )
+                if cursor.rowcount == 0:
+                    conn.execute("COMMIT")
+                    return None
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_item(updated) if updated is not None else None
+            except Exception:
+                if getattr(conn, "in_transaction", True):
+                    conn.execute("ROLLBACK")
+                raise
+
+    def approve_item(self, job_id: str, *, now: datetime | None = None) -> PublishItem | None:
+        """Approve a 'needs_review' clip, releasing it into 'pending' for scheduled publishing."""
+        current_now = _utc_now() if now is None else _to_utc(now)
+        now_iso = _format_dt(current_now)
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+
+                cur_status = str(row["status"])
+                if cur_status != "needs_review":
+                    raise PublishRetryConflictError(
+                        f"Publish item '{job_id}' has status '{cur_status}' and is not awaiting review."
+                    )
+
+                cursor = conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = 'pending',
+                        safety_status = 'approved',
+                        next_retry_at = NULL,
+                        next_attempt_at = NULL,
+                        updated_at = ?
+                    WHERE job_id = ? AND status = 'needs_review'
+                    """,
+                    (now_iso, job_id),
+                )
+                if cursor.rowcount != 1:
+                    raise PublishRetryConflictError(
+                        f"Publish item '{job_id}' changed state before approval."
+                    )
+                updated = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                return _row_to_item(updated) if updated is not None else None
+            except Exception:
+                if getattr(conn, "in_transaction", True):
+                    conn.execute("ROLLBACK")
+                raise
+
+    def reject_item(
+        self,
+        job_id: str,
+        *,
+        reason: str | None = None,
+        now: datetime | None = None,
+    ) -> PublishItem | None:
+        """Reject a 'needs_review' clip cleanly so it can never be auto-published."""
+        current_now = _utc_now() if now is None else _to_utc(now)
+        now_iso = _format_dt(current_now)
+        clean_reason = str(reason).strip() if reason and str(reason).strip() else None
+
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM publish_queue WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+
+                cur_status = str(row["status"])
+                if cur_status != "needs_review":
+                    raise PublishRetryConflictError(
+                        f"Publish item '{job_id}' has status '{cur_status}' and cannot be rejected."
+                    )
+
+                cursor = conn.execute(
+                    """
+                    UPDATE publish_queue
+                    SET status = 'rejected',
+                        safety_status = 'blocked',
+                        last_error = COALESCE(?, last_error),
+                        next_retry_at = NULL,
+                        next_attempt_at = NULL,
+                        updated_at = ?
+                    WHERE job_id = ? AND status = 'needs_review'
+                    """,
+                    (clean_reason, now_iso, job_id),
+                )
+                if cursor.rowcount != 1:
+                    raise PublishRetryConflictError(
+                        f"Publish item '{job_id}' changed state before rejection."
+                    )
                 updated = conn.execute(
                     "SELECT * FROM publish_queue WHERE job_id = ?",
                     (job_id,),

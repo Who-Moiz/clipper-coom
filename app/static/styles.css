@@ -811,6 +811,34 @@ input:focus,
   font-size: 0.78rem;
 }
 
+.review-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.btn-approve {
+  background: var(--green-soft);
+  color: var(--green-light);
+  border-color: rgba(16, 185, 129, 0.36);
+}
+
+.btn-approve:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(16, 185, 129, 0.58);
+}
+
+.btn-reject {
+  background: var(--red-soft);
+  color: var(--red-light);
+  border-color: rgba(225, 29, 72, 0.36);
+}
+
+.btn-reject:hover:not(:disabled) {
+  background: rgba(225, 29, 72, 0.22);
+  border-color: rgba(225, 29, 72, 0.58);
+}
+
 .form-feedback {
   font-size: 0.83rem;
   min-height: 1.1em;
@@ -1243,16 +1271,37 @@ input:focus,
 }
 
 .status-retry,
-.status-partial {
+.status-partial,
+.status-needs_review {
   color: var(--amber-light);
   background: var(--amber-soft);
   border-color: rgba(217, 119, 6, 0.36);
 }
 
-.status-failed {
+.status-failed,
+.status-rejected {
   color: var(--red-light);
   background: var(--red-soft);
   border-color: rgba(225, 29, 72, 0.38);
+}
+
+.safety-flags-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.safety-flag-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  font-weight: 600;
+  color: var(--amber-light);
+  background: var(--amber-soft);
+  border: 1px solid rgba(217, 119, 6, 0.34);
 }
 
 .mono {

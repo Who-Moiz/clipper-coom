@@ -25,6 +25,7 @@ from app.models import (
     RenderResult,
     SourceQueueItem,
     SourceQueueSubmitRequest,
+    TranscriptResult,
 )
 from app.pipeline import (
     align_clip_with_groq,
@@ -41,6 +42,7 @@ from app.publisher import (
     SECONDARY_ZERNIO_PLATFORMS,
     MultiPlatformPublisher,
     PublishQueue,
+    assess_clip_safety,
     classify_publish_halt_error,
     clips_overlap,
     compute_optimal_posting_hours,
@@ -97,6 +99,32 @@ def _build_clip_description(candidate: ClipCandidate) -> str:
     if reason and reason.lower() != title.lower():
         return reason
     return title or "Viral Clip"
+
+
+def _extract_clip_transcript_text(
+    transcript: TranscriptResult | None,
+    start: float,
+    end: float,
+) -> str:
+    """Extract spoken transcript words/segments overlapping [start, end] for safety screening."""
+    if transcript is None:
+        return ""
+    lo = float(start) - 0.5
+    hi = float(end) + 0.5
+    if transcript.words:
+        tokens = [
+            w.word.strip()
+            for w in transcript.words
+            if float(w.end) >= lo and float(w.start) <= hi and w.word.strip()
+        ]
+        if tokens:
+            return " ".join(tokens)
+    seg_texts = [
+        seg.text.strip()
+        for seg in transcript.segments
+        if float(seg.end) >= lo and float(seg.start) <= hi and seg.text.strip()
+    ]
+    return " ".join(seg_texts)
 
 
 def _safe_metric_int(value: Any) -> int:
@@ -765,16 +793,28 @@ class PipelineService:
                         framing_mode=dominant_mode,
                     )
 
+                    render_params = inspect.signature(render_vertical_clip).parameters
+                    accepts_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in render_params.values()
+                    )
+                    render_kwargs: dict[str, Any] = {
+                        "ass_path": ass_path,
+                        "prefer_qsv": job_settings.PREFER_QSV,
+                        "ffmpeg_bin": job_settings.FFMPEG_BIN,
+                        "clip_id": cand.clip_id,
+                        "target_width": job_settings.TARGET_WIDTH,
+                        "target_height": job_settings.TARGET_HEIGHT,
+                    }
+                    if "transformative_branding" in render_params or accepts_var_kw:
+                        render_kwargs["transformative_branding"] = job_settings.TRANSFORMATIVE_BRANDING
+                    if "hook_title" in render_params or accepts_var_kw:
+                        render_kwargs["hook_title"] = cand.title or cand.hook
+
                     render_res = render_vertical_clip(
                         raw_section_path,
                         output_mp4,
                         decisions,
-                        ass_path=ass_path,
-                        prefer_qsv=job_settings.PREFER_QSV,
-                        ffmpeg_bin=job_settings.FFMPEG_BIN,
-                        clip_id=cand.clip_id,
-                        target_width=job_settings.TARGET_WIDTH,
-                        target_height=job_settings.TARGET_HEIGHT,
+                        **render_kwargs,
                     )
                     rendered_clips.append(render_res)
                     self._update_job(job_id, rendered_clips=list(rendered_clips))
@@ -784,6 +824,7 @@ class PipelineService:
                         f"({render_res.duration:.2f}s) via {render_res.encoder_used} [{render_res.framing_mode}]",
                     )
 
+                    clip_tx_text = _extract_clip_transcript_text(transcript, cand.start, cand.end)
                     queued_item = self._enqueue_rendered_clip(
                         pipeline_job_id=job_id,
                         source_key=source_key,
@@ -791,16 +832,23 @@ class PipelineService:
                         render_res=render_res,
                         platforms=target_platforms,
                         dry_run=job.dry_run,
+                        clip_transcript=clip_tx_text,
                     )
                     enqueued_ok = True
                     publish_items.append(queued_item)
                     self._update_job(job_id, publish_jobs=list(publish_items))
-                    self._append_log(
-                        job_id,
-                        f"Enqueued {cand.clip_id} immediately ({queued_item.job_id}, dry_run={job.dry_run}).",
-                    )
-                    if not job.dry_run and not job_settings.DRY_RUN:
-                        self.trigger_publish_scheduler()
+                    if queued_item.status == "needs_review":
+                        flags_desc = ", ".join(queued_item.safety_flags) or queued_item.safety_status
+                        warn_msg = f"Held {cand.clip_id} ({queued_item.job_id}) in needs_review: {flags_desc}"
+                        self._append_warning(job_id, warn_msg)
+                        self._append_log(job_id, warn_msg)
+                    else:
+                        self._append_log(
+                            job_id,
+                            f"Enqueued {cand.clip_id} immediately ({queued_item.job_id}, dry_run={job.dry_run}).",
+                        )
+                        if not job.dry_run and not job_settings.DRY_RUN:
+                            self.trigger_publish_scheduler()
                 except Exception as clip_exc:
                     failed_clip_count += 1
                     last_clip_error = clip_exc
@@ -844,6 +892,7 @@ class PipelineService:
                     render_res=render_res,
                     platforms=target_platforms,
                     dry_run=job.dry_run,
+                    clip_transcript=_extract_clip_transcript_text(transcript, cand.start, cand.end),
                 )
                 finalized_items.append(item)
 
@@ -899,7 +948,7 @@ class PipelineService:
             for render in job.rendered_clips:
                 status_entry = queue_statuses.get(render.clip_id)
                 publish_status = status_entry[0] if status_entry else "not_queued"
-                if not include_published and publish_status == "published":
+                if not include_published and publish_status in {"published", "rejected"}:
                     continue
                 total += 1
         return total
@@ -915,7 +964,7 @@ class PipelineService:
                 cand = candidates_by_id.get(render.clip_id)
                 status_entry = queue_statuses.get(render.clip_id)
                 publish_status = status_entry[0] if status_entry else "not_queued"
-                if not include_published and publish_status == "published":
+                if not include_published and publish_status in {"published", "rejected"}:
                     continue
                 video_exists = Path(render.output_path).is_file()
                 ass_exists = bool(render.ass_path and Path(render.ass_path).is_file())
@@ -1009,7 +1058,32 @@ class PipelineService:
         render_res: RenderResult,
         platforms: list[str],
         dry_run: bool,
+        clip_transcript: str = "",
     ) -> PublishItem:
+        caption = _build_clip_caption(candidate)
+        if self.settings.SAFETY_GATE_ENABLED:
+            assessment = assess_clip_safety(
+                title=candidate.title,
+                caption=caption,
+                transcript=clip_transcript,
+                tags=candidate.tags,
+            )
+            safety_status = str(assessment["safety_status"])
+            safety_flags = list(assessment["safety_flags"])
+        else:
+            safety_status = "safe"
+            safety_flags = []
+
+        if safety_status in {"needs_review", "blocked"}:
+            initial_status = "needs_review"
+        elif self.settings.REQUIRE_MANUAL_APPROVAL:
+            initial_status = "needs_review"
+            safety_status = "needs_review"
+            if "manual_approval_required" not in safety_flags:
+                safety_flags.append("manual_approval_required")
+        else:
+            initial_status = "pending"
+
         return self.queue.enqueue(
             clip_id=candidate.clip_id,
             pipeline_job_id=pipeline_job_id,
@@ -1019,7 +1093,7 @@ class PipelineService:
             viral_score=candidate.viral_score,
             duration=render_res.duration,
             video_path=render_res.output_path,
-            caption=_build_clip_caption(candidate),
+            caption=caption,
             title=candidate.title.strip(),
             description=_build_clip_description(candidate),
             creator=candidate.creator,
@@ -1027,6 +1101,9 @@ class PipelineService:
             tags=candidate.tags,
             platforms=platforms,
             dry_run=dry_run,
+            safety_status=safety_status,
+            safety_flags=safety_flags,
+            initial_status=initial_status,
         )
 
     def _find_job_id_for_clip(self, clip_id: str) -> str | None:
@@ -1108,6 +1185,48 @@ class PipelineService:
             return False
         return self._cleanup_pipeline_source_for_job(pipeline_job_id, settings)
 
+    def _cleanup_clip_local_assets(
+        self,
+        item: PublishItem,
+        settings: Settings,
+        *,
+        reason_label: str = "publish",
+    ) -> bool:
+        """Delete local clip MP4/ASS subtitles and trigger job source cleanup if complete."""
+        video_path = Path(item.video_path)
+        deleted_ok = False
+        try:
+            existed = video_path.exists()
+            video_path.unlink(missing_ok=True)
+            if existed:
+                logger.info("Deleted local clip file after %s: %s", reason_label, video_path)
+            else:
+                logger.info("Local clip file already absent after %s: %s", reason_label, video_path)
+            deleted_ok = True
+        except OSError as exc:
+            logger.warning("Failed to delete local clip file %s after %s: %s", video_path, reason_label, exc)
+
+        ass_candidates: list[Path] = []
+        if item.clip_id:
+            ass_candidates.append(settings.OUTPUT_DIR / f"{item.clip_id}.ass")
+        if video_path.suffix:
+            ass_candidates.append(video_path.with_suffix(".ass"))
+        seen_ass: set[Path] = set()
+        for ass_path in ass_candidates:
+            resolved_ass = ass_path.resolve()
+            if resolved_ass in seen_ass:
+                continue
+            seen_ass.add(resolved_ass)
+            try:
+                if ass_path.exists():
+                    ass_path.unlink(missing_ok=True)
+                    logger.info("Deleted subtitle intermediate after %s: %s", reason_label, ass_path)
+            except OSError as exc:
+                logger.warning("Failed to delete subtitle file %s after %s: %s", ass_path, reason_label, exc)
+
+        self._maybe_cleanup_pipeline_source(item, settings)
+        return deleted_ok
+
     def _cleanup_published_video(self, item: PublishItem, settings: Settings) -> bool:
         """Delete local clip MP4/ASS subtitles and trigger full-source cleanup when all platforms published."""
         if not settings.DELETE_AFTER_PUBLISH:
@@ -1124,39 +1243,7 @@ class PipelineService:
                 if plat_status != "published":
                     return False
 
-        video_path = Path(item.video_path)
-        deleted_ok = False
-        try:
-            existed = video_path.exists()
-            video_path.unlink(missing_ok=True)
-            if existed:
-                logger.info("Deleted local clip file after full publish: %s", video_path)
-            else:
-                logger.info("Local clip file already absent after full publish: %s", video_path)
-            deleted_ok = True
-        except OSError as exc:
-            logger.warning("Failed to delete local clip file %s after publish: %s", video_path, exc)
-
-        ass_candidates: list[Path] = []
-        if item.clip_id:
-            ass_candidates.append(settings.OUTPUT_DIR / f"{item.clip_id}.ass")
-        if video_path.suffix:
-            ass_candidates.append(video_path.with_suffix(".ass"))
-        seen_ass: set[Path] = set()
-        for ass_path in ass_candidates:
-            resolved_ass = ass_path.resolve()
-            if resolved_ass in seen_ass:
-                continue
-            seen_ass.add(resolved_ass)
-            try:
-                if ass_path.exists():
-                    ass_path.unlink(missing_ok=True)
-                    logger.info("Deleted subtitle intermediate after full publish: %s", ass_path)
-            except OSError as exc:
-                logger.warning("Failed to delete subtitle file %s after publish: %s", ass_path, exc)
-
-        self._maybe_cleanup_pipeline_source(item, settings)
-        return deleted_ok
+        return self._cleanup_clip_local_assets(item, settings, reason_label="full publish")
 
     def _get_cached_analytics_videos(self) -> list[dict[str, Any]]:
         """Read cached Zernio video analytics from memory or SQLite snapshot without making HTTP requests."""
@@ -1333,6 +1420,63 @@ class PipelineService:
     def retry_queue_item(self, job_id: str) -> PublishItem | None:
         """Reset a publish queue item for immediate retry."""
         return self.queue.reset_for_retry(job_id)
+
+    def approve_queue_item(self, job_id: str) -> PublishItem | None:
+        """Approve a 'needs_review' clip back into 'pending' and wake scheduler if live."""
+        updated = self.queue.approve_item(job_id)
+        if updated is not None and not self.settings.DRY_RUN and not updated.dry_run:
+            self.trigger_publish_scheduler()
+        return updated
+
+    def reject_queue_item(self, job_id: str, *, reason: str | None = None) -> PublishItem | None:
+        """Reject a 'needs_review' clip and remove its local rendered MP4/ASS assets."""
+        rejected = self.queue.reject_item(job_id, reason=reason)
+        if rejected is not None:
+            self._cleanup_clip_local_assets(rejected, self.settings, reason_label="manual rejection")
+        return rejected
+
+    def audit_pending_safety(self) -> dict[str, Any]:
+        """Scan existing 'pending' queue items and quarantine flagged clips into 'needs_review'."""
+        if not self.settings.SAFETY_GATE_ENABLED:
+            return {"scanned": 0, "flagged_count": 0, "flagged": []}
+
+        pending_items = self.queue.list_items(limit=10000, status="pending")
+        if not pending_items:
+            return {"scanned": 0, "flagged_count": 0, "flagged": []}
+
+        transcript_by_clip: dict[str, str] = {}
+        for job in self.list_jobs():
+            for cand in job.candidates:
+                tx_text = _extract_clip_transcript_text(job.transcript, cand.start, cand.end)
+                extra = " ".join(part for part in (cand.hook, cand.reason) if part)
+                combined = f"{tx_text}\n{extra}".strip() if tx_text else extra
+                if combined:
+                    transcript_by_clip[cand.clip_id] = combined
+
+        flagged: list[PublishItem] = []
+        for item in pending_items:
+            if item.safety_status == "approved":
+                continue
+            assessment = assess_clip_safety(
+                title=item.title,
+                caption=f"{item.description}\n{item.caption}",
+                transcript=transcript_by_clip.get(item.clip_id, ""),
+                tags=item.tags,
+            )
+            if assessment["safety_status"] in {"needs_review", "blocked"}:
+                moved = self.queue.mark_needs_review(
+                    item.job_id,
+                    safety_status=str(assessment["safety_status"]),
+                    safety_flags=list(assessment["safety_flags"]),
+                )
+                if moved is not None:
+                    flagged.append(moved)
+
+        return {
+            "scanned": len(pending_items),
+            "flagged_count": len(flagged),
+            "flagged": [item.model_dump() for item in flagged],
+        }
 
     def evaluate_daily_rollover(
         self,
@@ -1521,6 +1665,12 @@ class PipelineService:
                 reconciled_pub,
             )
         self.queue.reconcile_interrupted_sources()
+        audit_summary = self.audit_pending_safety()
+        if audit_summary["flagged_count"] > 0:
+            logger.warning(
+                "Startup safety audit moved %d pending clip(s) into needs_review.",
+                audit_summary["flagged_count"],
+            )
         self._worker_stop_event.clear()
 
         if self._source_worker_thread is None or not self._source_worker_thread.is_alive():

@@ -106,6 +106,8 @@ class PublishItem(BaseModel):
     tags: list[str] = Field(default_factory=list)
     platforms: list[str] = Field(default_factory=list)
     status: str = "pending"
+    safety_status: str = "safe"
+    safety_flags: list[str] = Field(default_factory=list)
     attempts: int = 0
     max_attempts: int = 3
     last_error: str | None = None

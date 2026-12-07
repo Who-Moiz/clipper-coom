@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     ADAPTIVE_CAP_RECOVERY_STEP: int = Field(default=3, ge=1)
     SMART_SCHEDULER_ENABLED: bool = True
     SMART_SCHEDULER_MIN_SAMPLES: int = Field(default=12, ge=0)
+    SAFETY_GATE_ENABLED: bool = True
+    REQUIRE_MANUAL_APPROVAL: bool = False
+    TRANSFORMATIVE_BRANDING: bool = True
 
     LLM_PRIMARY_PROVIDER: Literal["groq", "gemini"] = "groq"
 

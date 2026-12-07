@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from app.models import TranscriptSegment, TranscriptWord
+from app.publisher.zernio import sanitize_publish_text
 
 _PLAY_RES_X = 1080
 _PLAY_RES_Y = 1920
@@ -155,7 +156,10 @@ def generate_ass_subtitles(
     ordered_words = sorted(words, key=lambda item: (float(item.start), float(item.end)))
     shifted_words: list[TranscriptWord] = []
     for word in ordered_words:
-        text = word.word.strip()
+        raw_text = word.word.strip()
+        if not raw_text:
+            continue
+        text = sanitize_publish_text(raw_text)
         if not text:
             continue
         w_start = float(word.start)

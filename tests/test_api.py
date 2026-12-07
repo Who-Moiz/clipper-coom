@@ -2944,3 +2944,144 @@ def test_frontend_safe_http_url_helper_rejects_non_http_schemes() -> None:
     )
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_safety_gate_approve_reject_and_startup_audit_endpoints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.service import PipelineService
+
+    settings = _make_settings(tmp_path).model_copy(
+        update={
+            "SAFETY_GATE_ENABLED": True,
+            "REQUIRE_MANUAL_APPROVAL": False,
+        }
+    )
+    app = create_app(settings)
+    svc: PipelineService = app.state.service
+
+    out_dir = settings.OUTPUT_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mp4_a = out_dir / "clip_audit_approve.mp4"
+    ass_a = out_dir / "clip_audit_approve.ass"
+    mp4_b = out_dir / "clip_audit_reject.mp4"
+    ass_b = out_dir / "clip_audit_reject.ass"
+    mp4_clean = out_dir / "clip_audit_clean.mp4"
+    for p in (mp4_a, mp4_b, mp4_clean):
+        p.write_bytes(b"mp4-bytes")
+    for p in (ass_a, ass_b):
+        p.write_text("[Script Info]\n", encoding="utf-8")
+
+    # Seed legacy-style pre-existing pending rows (one with triggers, one toxic, one clean)
+    item_a = svc.queue.enqueue(
+        clip_id="clip_audit_approve",
+        video_path=str(mp4_a),
+        title="Wild Scene with NPC at Night",
+        caption="Wild scene with an npc outside the club",
+        viral_score=95.0,
+        dry_run=True,
+    )
+    item_b = svc.queue.enqueue(
+        clip_id="clip_audit_reject",
+        video_path=str(mp4_b),
+        title="Cocaine Bag & Gunpoint Ambush",
+        caption="Found coke during gunpoint shooting",
+        viral_score=92.0,
+        dry_run=True,
+    )
+    item_clean = svc.queue.enqueue(
+        clip_id="clip_audit_clean",
+        video_path=str(mp4_clean),
+        title="Clean Racing Finish",
+        caption="Photo finish lap 3",
+        viral_score=80.0,
+        dry_run=True,
+    )
+
+    # Mock pipeline job history containing an extra clip where REQUIRE_MANUAL_APPROVAL=True is also verified
+    monkeypatch.setattr(svc, "_scheduler_worker_loop", lambda *a, **kw: None)
+    monkeypatch.setattr(svc, "_source_worker_loop", lambda *a, **kw: None)
+
+    with TestClient(app) as client:
+        # Startup audit ran inside start_background_workers() -> flagged item_a & item_b, kept item_clean pending
+        q_items = client.get("/api/queue?active_only=true").json()
+        by_id = {row["job_id"]: row for row in q_items}
+        assert by_id[item_a.job_id]["status"] == "needs_review"
+        assert "mature_npc:npc" in by_id[item_a.job_id]["safety_flags"]
+        assert by_id[item_b.job_id]["status"] == "needs_review"
+        assert "drugs:cocaine" in by_id[item_b.job_id]["safety_flags"]
+        assert by_id[item_clean.job_id]["status"] == "pending"
+
+        # Cannot force publish when actionable queue contains only needs_review items vs processing clean first
+        proc_clean = client.post("/api/queue/process").json()
+        assert proc_clean["count"] == 1
+        assert proc_clean["processed"][0]["job_id"] == item_clean.job_id
+
+        # Now only needs_review clips remain -> process & force-publish must NOT touch them
+        assert client.post("/api/queue/process").json()["count"] == 0
+        assert client.post("/api/queue/force-publish-next").status_code == 409
+
+        # Approve item_a -> moves back to 'pending' and keeps approved safety_status across re-audits
+        app_resp = client.post(f"/api/queue/{item_a.job_id}/approve")
+        assert app_resp.status_code == 200
+        assert app_resp.json()["status"] == "pending"
+        assert app_resp.json()["safety_status"] == "approved"
+        assert client.post(f"/api/queue/{item_a.job_id}/approve").status_code == 409
+        assert client.post("/api/queue/missing_id/approve").status_code == 404
+
+        audit_again = client.post("/api/queue/audit-safety")
+        assert audit_again.status_code == 200
+        assert audit_again.json()["flagged_count"] == 0
+        assert svc.queue.get(item_a.job_id).status == "pending"  # type: ignore[union-attr]
+
+        # Reject item_b -> transitions to 'rejected' and deletes local MP4 & ASS immediately
+        rej_resp = client.post(f"/api/queue/{item_b.job_id}/reject")
+        assert rej_resp.status_code == 200
+        assert rej_resp.json()["status"] == "rejected"
+        assert not mp4_b.exists()
+        assert not ass_b.exists()
+        assert client.post(f"/api/queue/{item_b.job_id}/reject").status_code == 409
+
+        # Rejected item no longer clutters active queue
+        active_ids = {row["job_id"] for row in client.get("/api/queue?active_only=true").json()}
+        assert item_b.job_id not in active_ids
+        assert item_a.job_id in active_ids
+
+        # Verify REQUIRE_MANUAL_APPROVAL holds even safe clips in needs_review when enabled
+        svc.settings = svc.settings.model_copy(update={"REQUIRE_MANUAL_APPROVAL": True})
+        held_safe = svc._enqueue_rendered_clip(
+            pipeline_job_id="job_manual",
+            candidate=ClipCandidate(
+                clip_id="clip_manual_hold",
+                title="Safe Victory Clip",
+                hook="Nice finish",
+                start=0.0,
+                end=38.0,
+                duration=38.0,
+                viral_score=85.0,
+                reason="Peak",
+            ),
+            render_res=RenderResult(
+                clip_id="clip_manual_hold",
+                output_path=str(mp4_a),
+                width=1080,
+                height=1920,
+                duration=38.0,
+                encoder_used="libx264",
+                framing_mode="full_screen",
+            ),
+            platforms=["youtube"],
+            dry_run=True,
+        )
+        assert held_safe.status == "needs_review"
+        assert "manual_approval_required" in held_safe.safety_flags
+
+        # Check Dashboard UI static markers for review badge & buttons
+        js_text = client.get("/static/app.js").text
+        css_text = client.get("/static/styles.css").text
+        assert "NEEDS REVIEW" in js_text
+        assert "/approve" in js_text
+        assert "/reject" in js_text
+        assert "safety-flag-chip" in js_text
+        assert ".status-needs_review" in css_text

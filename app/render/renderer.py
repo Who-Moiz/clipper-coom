@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +14,8 @@ from typing import Any
 from uuid import uuid4
 
 from app.models import FramingBox, FramingDecision, RenderResult
-from app.render.captions import format_ffmpeg_ass_filter, make_windows_safe_name
+from app.publisher.zernio import sanitize_publish_text
+from app.render.captions import escape_ffmpeg_filter_path, format_ffmpeg_ass_filter, make_windows_safe_name
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +23,114 @@ _QSV_PROBE_CACHE: dict[tuple[str, int], bool] = {}
 _FILTER_SCRIPT_FLAG_CACHE: dict[tuple[str, int], str | None] = {}
 _MAX_DIRECT_ASS_PATH_CHARS = 180
 _MAX_INLINE_FILTER_CHARS = 8000
+_DEFAULT_WATERMARK_TEXT = "@ClipperCoom"
+_FONT_CANDIDATE_PATHS = (
+    r"C:\Windows\Fonts\segoeuib.ttf",
+    r"C:\Windows\Fonts\arialbd.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+)
+
+
+def _resolve_drawtext_fontfile() -> Path | None:
+    for raw_path in _FONT_CANDIDATE_PATHS:
+        candidate = Path(raw_path)
+        if candidate.is_file():
+            return candidate
+    if os.name == "nt":
+        win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        if win_fonts.is_dir():
+            for name in ("segoeuib.ttf", "arialbd.ttf", "calibrib.ttf", "arial.ttf", "tahoma.ttf"):
+                candidate = win_fonts / name
+                if candidate.is_file():
+                    return candidate
+    return None
+
+
+def _clean_overlay_label(raw_text: str | None, *, max_chars: int, fallback: str) -> str:
+    sanitized = sanitize_publish_text(str(raw_text or "").strip())
+    ascii_safe = "".join(ch if ord(ch) <= 0xFFFF else " " for ch in sanitized)
+    collapsed = re.sub(r"\s+", " ", ascii_safe).strip()
+    if not collapsed:
+        return fallback
+    if len(collapsed) <= max_chars:
+        return collapsed
+    cutoff = max(4, max_chars - 3)
+    trimmed = collapsed[:cutoff].rstrip()
+    if " " in trimmed:
+        trimmed = trimmed.rsplit(" ", 1)[0].rstrip()
+    return f"{trimmed or collapsed[:cutoff]}..."
+
+
+def _escape_drawtext_text(value: str) -> str:
+    safe = value.replace("'", "\u2019")
+    safe = safe.replace("\\", r"\\")
+    safe = safe.replace(":", r"\:")
+    safe = safe.replace("%", r"\%")
+    safe = safe.replace(",", r"\,")
+    return safe
+
+
+def _build_transformative_post_filters(
+    *,
+    target_w: int,
+    target_h: int,
+    hook_title: str | None,
+    watermark_text: str,
+) -> tuple[list[str], list[str]]:
+    """Build subtle 1.03x zoom/crop + Studio Dark hook card & watermark filters."""
+    zoom_w = max(target_w, ((int(round(target_w * 1.03))) // 2) * 2)
+    zoom_h = max(target_h, ((int(round(target_h * 1.03))) // 2) * 2)
+    crop_x = max(0, (zoom_w - target_w) // 2)
+    crop_y = max(0, (zoom_h - target_h) // 2)
+    pre_ass_filters = [
+        f"scale={zoom_w}:{zoom_h}:flags=lanczos",
+        f"crop={target_w}:{target_h}:{crop_x}:{crop_y}",
+        "setsar=1",
+    ]
+
+    banner_label = _escape_drawtext_text(
+        _clean_overlay_label(hook_title, max_chars=42, fallback="VIRAL HIGHLIGHT")
+    )
+    wm_label = _escape_drawtext_text(
+        _clean_overlay_label(watermark_text, max_chars=28, fallback=_DEFAULT_WATERMARK_TEXT)
+    )
+
+    box_w = max(160, int(round(target_w * 0.86)))
+    box_h = max(44, int(round(target_h * 0.044)))
+    box_x = max(0, (target_w - box_w) // 2)
+    box_y = max(14, int(round(target_h * 0.024)))
+    title_fs = max(18, int(round(target_w * 0.031)))
+    wm_fs = max(14, int(round(target_w * 0.022)))
+    wm_pad = max(16, int(round(target_w * 0.028)))
+
+    overlay_filters = [
+        f"drawbox=x={box_x}:y={box_y}:w={box_w}:h={box_h}:color=0x09090b@0.84:t=fill",
+        f"drawbox=x={box_x}:y={box_y}:w={box_w}:h={box_h}:color=0x3f3f46@0.90:t=2",
+    ]
+
+    font_path = _resolve_drawtext_fontfile()
+    if font_path is not None:
+        font_esc = escape_ffmpeg_filter_path(font_path).replace("'", r"'\\\''")
+        font_opt = f"fontfile='{font_esc}':"
+        overlay_filters.append(
+            f"drawtext={font_opt}text='{banner_label}':expansion=none:"
+            f"x=(w-text_w)/2:y={box_y}+({box_h}-text_h)/2:"
+            f"fontsize={title_fs}:fontcolor=0xfafafa"
+        )
+        overlay_filters.append(
+            f"drawtext={font_opt}text='{wm_label}':expansion=none:"
+            f"x=w-text_w-{wm_pad}:y=h-text_h-{wm_pad}:"
+            f"fontsize={wm_fs}:fontcolor=0xf4f4f5@0.70:"
+            f"box=1:boxcolor=0x09090b@0.48:boxborderw=8"
+        )
+
+    return pre_ass_filters, overlay_filters
 
 
 def _run_subprocess_safe(
@@ -348,6 +459,10 @@ def _build_filter_complex(
     ass_path: Path | None,
     has_audio: bool,
     total_duration: float,
+    *,
+    transformative_branding: bool = True,
+    hook_title: str | None = None,
+    watermark_text: str = _DEFAULT_WATERMARK_TEXT,
 ) -> str:
     parts: list[str] = []
 
@@ -396,8 +511,18 @@ def _build_filter_complex(
         parts.append(f"{''.join(seg_out_labels)}concat=n={n}:v=1:a=0[vframed]")
 
     post_filters: list[str] = ["setpts=PTS-STARTPTS", "fps=30"]
+    branding_overlays: list[str] = []
+    if transformative_branding:
+        zoom_filters, branding_overlays = _build_transformative_post_filters(
+            target_w=target_w,
+            target_h=target_h,
+            hook_title=hook_title,
+            watermark_text=watermark_text,
+        )
+        post_filters.extend(zoom_filters)
     if ass_path is not None:
         post_filters.append(format_ffmpeg_ass_filter(ass_path))
+    post_filters.extend(branding_overlays)
     post_filters.append("format=yuv420p")
     parts.append(f"[vframed]{','.join(post_filters)}[vout]")
 
@@ -422,6 +547,9 @@ def render_vertical_clip(
     target_height: int = 1920,
     preview_dir: Path | str | None = None,
     extract_previews: bool = True,
+    transformative_branding: bool = True,
+    hook_title: str | None = None,
+    watermark_text: str = _DEFAULT_WATERMARK_TEXT,
 ) -> RenderResult:
     """Render a 1080x1920 vertical MP4 with split/full framing, ASS burn-in, and CFR A/V sync."""
     in_path = Path(input_path)
@@ -474,6 +602,9 @@ def render_vertical_clip(
             ass_path=eff_ass_path,
             has_audio=has_audio,
             total_duration=total_duration,
+            transformative_branding=transformative_branding,
+            hook_title=hook_title,
+            watermark_text=watermark_text,
         )
         # Use FFmpeg's script-file option (`-/filter_complex` on FFmpeg 7+ or legacy
         # `-filter_complex_script`) so large filtergraphs never exceed Windows' 32k CLI limit.

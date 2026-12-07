@@ -830,7 +830,9 @@ async function loadPlatformHealth(forceRefresh = false) {
 async function loadQueue() {
   try {
     const { data: rawItems, response } = await _fetchJsonResponse("/api/queue?active_only=true&limit=500");
-    const items = (rawItems || []).filter((item) => item.status !== "published" && item.status !== "dry_run");
+    const items = (rawItems || []).filter(
+      (item) => item.status !== "published" && item.status !== "dry_run" && item.status !== "rejected",
+    );
     const headerTotalRaw = Number(response.headers.get("X-Total-Count"));
     const totalCount =
       Number.isFinite(headerTotalRaw) && headerTotalRaw >= items.length ? headerTotalRaw : items.length;
@@ -875,8 +877,18 @@ async function loadQueue() {
           .filter(Boolean)
           .join(" &middot; ");
         const tagsText = (item.tags || []).map((t) => `#${t.replace(/^#/, "")}`).join(" ");
+        const safetyFlags = Array.isArray(item.safety_flags) ? item.safety_flags : [];
+        const safetyFlagsHtml =
+          safetyFlags.length > 0
+            ? `<div class="safety-flags-row">${safetyFlags
+                .map((flag) => `<span class="safety-flag-chip">${escapeHtml(flag)}</span>`)
+                .join("")}</div>`
+            : "";
         const platformChips = renderPlatformChips(item.platform_results);
         const detailBits = [];
+        if (item.status === "needs_review" && !safetyFlags.length) {
+          detailBits.push('<div class="mono text-warn">Awaiting manual safety review before publishing</div>');
+        }
         if (item.external_post_id) {
           detailBits.push(`<div class="mono text-success">${escapeHtml(item.external_post_id)}</div>`);
         }
@@ -888,15 +900,22 @@ async function loadQueue() {
           detailBits.push(
             `<div class="mono text-info">Scheduled: ${escapeHtml(formatTimestamp(schedIso))} (${escapeHtml(formatCountdown(schedIso))})</div>`,
           );
-        } else if (!detailBits.length) {
+        } else if (!detailBits.length && !safetyFlags.length) {
           detailBits.push('<span class="mono text-muted">ready</span>');
         }
-        const detail = `${detailBits.join("")}${platformChips}`;
+        const detail = `${safetyFlagsHtml}${detailBits.join("")}${platformChips}`;
 
+        const statusLabel = item.status === "needs_review" ? "NEEDS REVIEW" : item.status;
         const canRetry = item.status === "failed" || item.status === "retry" || item.status === "partial";
-        const retryBtn = canRetry
-          ? `<button type="button" class="btn btn-ghost btn-sm retry-btn" data-job-id="${escapeHtml(item.job_id)}">Retry</button>`
-          : '<span class="mono text-muted">-</span>';
+        const actionHtml =
+          item.status === "needs_review"
+            ? `<div class="review-actions">
+                <button type="button" class="btn btn-approve btn-sm approve-btn" data-job-id="${escapeHtml(item.job_id)}">Approve</button>
+                <button type="button" class="btn btn-reject btn-sm reject-btn" data-job-id="${escapeHtml(item.job_id)}">Reject</button>
+              </div>`
+            : canRetry
+              ? `<button type="button" class="btn btn-ghost btn-sm retry-btn" data-job-id="${escapeHtml(item.job_id)}">Retry</button>`
+              : '<span class="mono text-muted">-</span>';
 
         return `
           <tr>
@@ -912,10 +931,10 @@ async function loadQueue() {
               ${tagsText ? `<div class="mono text-accent">${escapeHtml(tagsText)}</div>` : ""}
             </td>
             <td>${modeBadge}</td>
-            <td><span class="status-pill status-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></td>
+            <td><span class="status-pill status-${escapeHtml(item.status)}">${escapeHtml(statusLabel)}</span></td>
             <td class="mono">${escapeHtml(item.attempts)} / ${escapeHtml(item.max_attempts)}</td>
             <td>${detail}</td>
-            <td>${retryBtn}</td>
+            <td>${actionHtml}</td>
           </tr>
         `;
       })
@@ -1610,6 +1629,46 @@ el.resumePublishingBtn.addEventListener("click", async () => {
 });
 
 el.queueTbody.addEventListener("click", async (event) => {
+  const approveBtn = event.target.closest(".approve-btn");
+  if (approveBtn) {
+    const jobId = approveBtn.getAttribute("data-job-id");
+    approveBtn.disabled = true;
+    try {
+      await apiJson(`/api/queue/${encodeURIComponent(jobId)}/approve`, { method: "POST" });
+      setFeedback(el.queueFeedback, `Approved ${jobId} for publishing.`);
+      await Promise.all([
+        loadQueue(),
+        state.route === "shorts" ? loadClips() : loadShortsCount(),
+        loadPublisherState(),
+        loadPlatformHealth(false),
+      ]);
+    } catch (err) {
+      setFeedback(el.queueFeedback, `Approve failed: ${err.message}`, true);
+      approveBtn.disabled = false;
+    }
+    return;
+  }
+
+  const rejectBtn = event.target.closest(".reject-btn");
+  if (rejectBtn) {
+    const jobId = rejectBtn.getAttribute("data-job-id");
+    rejectBtn.disabled = true;
+    try {
+      await apiJson(`/api/queue/${encodeURIComponent(jobId)}/reject`, { method: "POST" });
+      setFeedback(el.queueFeedback, `Rejected ${jobId} and removed local clip media.`);
+      await Promise.all([
+        loadQueue(),
+        state.route === "shorts" ? loadClips() : loadShortsCount(),
+        loadPublisherState(),
+        loadPlatformHealth(false),
+      ]);
+    } catch (err) {
+      setFeedback(el.queueFeedback, `Reject failed: ${err.message}`, true);
+      rejectBtn.disabled = false;
+    }
+    return;
+  }
+
   const btn = event.target.closest(".retry-btn");
   if (!btn) return;
   const jobId = btn.getAttribute("data-job-id");

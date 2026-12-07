@@ -17,6 +17,7 @@ from app.publisher.router import (
     confirm_publishing_queue,
     process_queue_batch,
 )
+from app.publisher.safety import assess_clip_safety
 from app.publisher.zernio import (
     ZernioClient,
     ZernioPublishError,
@@ -38,6 +39,7 @@ __all__ = [
     "SECONDARY_ZERNIO_PLATFORMS",
     "ZernioClient",
     "ZernioPublishError",
+    "assess_clip_safety",
     "build_post_caption",
     "classify_publish_halt_error",
     "clips_overlap",

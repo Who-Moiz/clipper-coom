@@ -400,6 +400,30 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Publish item '{job_id}' not found")
         return updated
 
+    @application.post("/api/queue/{job_id}/approve", response_model=PublishItem)
+    def approve_queue_item(job_id: str, request: Request) -> PublishItem:
+        try:
+            updated = _get_service(request).approve_queue_item(job_id)
+        except PublishRetryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Publish item '{job_id}' not found")
+        return updated
+
+    @application.post("/api/queue/{job_id}/reject", response_model=PublishItem)
+    def reject_queue_item(job_id: str, request: Request) -> PublishItem:
+        try:
+            updated = _get_service(request).reject_queue_item(job_id)
+        except PublishRetryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Publish item '{job_id}' not found")
+        return updated
+
+    @application.post("/api/queue/audit-safety")
+    def audit_queue_safety(request: Request) -> dict[str, Any]:
+        return _get_service(request).audit_pending_safety()
+
     return application
 
 

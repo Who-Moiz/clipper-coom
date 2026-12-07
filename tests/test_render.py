@@ -605,3 +605,104 @@ def test_render_atomic_part_file_cleans_up_on_failure_and_timeout(
     assert not out_path.exists()
     assert list(tmp_path.glob("*.part*")) == []
 
+
+def test_ass_subtitles_sanitize_shadowban_words(tmp_path: Path) -> None:
+    words = [
+        TranscriptWord(word="They", start=0.1, end=0.4),
+        TranscriptWord(word="started", start=0.4, end=0.8),
+        TranscriptWord(word="shooting", start=0.8, end=1.2),
+        TranscriptWord(word="and", start=1.2, end=1.4),
+        TranscriptWord(word="fucking", start=1.4, end=1.8),
+        TranscriptWord(word="[ __ ]", start=1.8, end=2.0),
+        TranscriptWord(word="to", start=2.0, end=2.2),
+        TranscriptWord(word="kill!", start=2.2, end=2.6),
+    ]
+    ass_path = generate_ass_subtitles(
+        words,
+        clip_start=0.0,
+        clip_end=3.0,
+        output_ass_path=tmp_path / "sanitized.ass",
+        framing_mode="split_screen",
+    )
+    content = ass_path.read_text(encoding="utf-8")
+    assert "firing" in content
+    assert "freaking" in content
+    assert "defeat!" in content
+    assert "shooting" not in content.lower()
+    assert "fucking" not in content.lower()
+    assert "[ __ ]" not in content
+    assert "kill" not in content.lower()
+
+
+def test_transformative_branding_filtergraph_and_real_ffmpeg_render(tmp_path: Path) -> None:
+    decisions = [
+        FramingDecision(
+            start=0.0,
+            end=2.0,
+            mode="split_screen",
+            face_box=FramingBox(x=0, y=0, width=320, height=240),
+        )
+    ]
+    graph_on = _build_filter_complex(
+        decisions=decisions,
+        in_w=1280,
+        in_h=720,
+        target_w=1080,
+        target_h=1920,
+        ass_path=None,
+        has_audio=True,
+        total_duration=2.0,
+        transformative_branding=True,
+        hook_title="Crazy Bank Shootout!",
+        watermark_text="@ClipperCoom",
+    )
+    assert "scale=1112:1978:flags=lanczos" in graph_on
+    assert "crop=1080:1920:16:29" in graph_on
+    assert "drawbox=" in graph_on
+    assert "0x09090b@0.84" in graph_on
+    assert "0x3f3f46@0.90" in graph_on
+    assert "Showdown" in graph_on
+    assert "shootout" not in graph_on.lower()
+    assert "@ClipperCoom" in graph_on
+    for neon in ("#22d3ee", "#7c3aed", "22d3ee", "7c3aed"):
+        assert neon not in graph_on.lower()
+
+    graph_off = _build_filter_complex(
+        decisions=decisions,
+        in_w=1280,
+        in_h=720,
+        target_w=1080,
+        target_h=1920,
+        ass_path=None,
+        has_audio=True,
+        total_duration=2.0,
+        transformative_branding=False,
+        hook_title="Clutch Victory",
+    )
+    assert "scale=1112:1978" not in graph_off
+    assert "drawbox=" not in graph_off
+    assert "drawtext=" not in graph_off
+
+    # Verify real FFmpeg execution succeeds cleanly with transformative_branding=True
+    full_video = _create_full_screen_fixture(tmp_path, duration=1.5)
+    out_mp4 = tmp_path / "branded_out.mp4"
+    res = render_vertical_clip(
+        full_video,
+        out_mp4,
+        [
+            FramingDecision(
+                start=0.0,
+                end=1.5,
+                mode="full_screen",
+                face_box=FramingBox(x=440, y=160, width=400, height=400),
+            )
+        ],
+        prefer_qsv=False,
+        extract_previews=False,
+        transformative_branding=True,
+        hook_title="Unstoppable Comeback: Chat Went Wild!",
+    )
+    assert out_mp4.is_file() and res.width == 1080 and res.height == 1920
+    info = _ffprobe_streams(out_mp4)
+    assert abs(float(info["video"]["duration"]) - float(info["audio"]["duration"])) < 0.1
+
