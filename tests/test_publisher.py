@@ -3911,3 +3911,199 @@ def test_safety_gate_assesses_triggers_and_blocks_claim_next_due(tmp_path: Path)
     assert queue.claim_next_due(now=t0, ignore_schedule=False) is None
     assert queue.claim_next_due(now=t0, ignore_schedule=True) is None
     assert queue.has_actionable_items() is False
+
+
+def test_retention_first_short_clip_priority_and_toggle(tmp_path: Path) -> None:
+    t0 = datetime(2026, 4, 10, 12, 0, 0, tzinfo=timezone.utc)
+    queue = PublishQueue(
+        tmp_path / "retention.db",
+        prioritize_short_clips=True,
+        short_clip_max_seconds=55,
+    )
+
+    long_98 = queue.enqueue(
+        clip_id="clip-long-98",
+        video_path=str(_create_dummy_video(tmp_path / "long98.mp4")),
+        title="Long Clip 98",
+        caption="Long 95s clip",
+        viral_score=98.0,
+        duration=95.0,
+        dry_run=False,
+    )
+    short_90 = queue.enqueue(
+        clip_id="clip-short-90",
+        video_path=str(_create_dummy_video(tmp_path / "short90.mp4")),
+        title="Short Clip 90",
+        caption="Short 42s clip",
+        viral_score=90.0,
+        duration=42.0,
+        dry_run=False,
+    )
+    short_85 = queue.enqueue(
+        clip_id="clip-short-85",
+        video_path=str(_create_dummy_video(tmp_path / "short85.mp4")),
+        title="Short Clip 85",
+        caption="Shorter 30s 85 clip",
+        viral_score=85.0,
+        duration=30.0,
+        dry_run=False,
+    )
+    unknown_dur = queue.enqueue(
+        clip_id="clip-unknown-99",
+        video_path=str(_create_dummy_video(tmp_path / "unk99.mp4")),
+        title="Unknown Duration 99",
+        caption="Unknown duration clip",
+        viral_score=99.0,
+        duration=None,
+        dry_run=False,
+    )
+    partial_long = queue.enqueue(
+        clip_id="clip-partial-long",
+        video_path=str(_create_dummy_video(tmp_path / "part95.mp4")),
+        title="Partial Long Recovery",
+        caption="Partial recovery 95s",
+        viral_score=50.0,
+        duration=95.0,
+        dry_run=False,
+    )
+    queue.mark_partial(
+        partial_long.job_id,
+        external_post_id="zernio:part",
+        error="temporary error",
+        retryable=True,
+        base_backoff_seconds=0,
+        platform_results={"tiktok": {"status": "published"}, "youtube": {"status": "failed"}},
+        now=t0,
+    )
+
+    # Active listing, pending listing, and publisher_state all follow the exact retention tier order.
+    assert [item.clip_id for item in queue.list_active_items()] == [
+        partial_long.clip_id,
+        short_90.clip_id,
+        short_85.clip_id,
+        unknown_dur.clip_id,
+        long_98.clip_id,
+    ]
+    assert [item.clip_id for item in queue.list_items(status="pending")] == [
+        short_90.clip_id,
+        short_85.clip_id,
+        unknown_dur.clip_id,
+        long_98.clip_id,
+    ]
+    assert queue.get_publisher_state(now=t0 + timedelta(seconds=1)).next_scheduled_clip_id == partial_long.clip_id
+
+    # Claim sequence: partial wins first, then <=55s shorts (90 before 85), then long/unknown by score DESC.
+    claimed_order: list[str] = []
+    while (claimed := queue.claim_next_due(now=t0 + timedelta(seconds=2))) is not None:
+        claimed_order.append(claimed.clip_id)
+    assert claimed_order == [
+        partial_long.clip_id,
+        short_90.clip_id,
+        short_85.clip_id,
+        unknown_dur.clip_id,
+        long_98.clip_id,
+    ]
+
+    # When PRIORITIZE_SHORT_CLIPS=False, pure viral_score DESC ranks 95s/98 ahead of 42s/90.
+    svc_settings = Settings(
+        _env_file=None,
+        PRIORITIZE_SHORT_CLIPS=False,
+        SHORT_CLIP_MAX_SECONDS=55,
+        DATA_DIR=tmp_path / "off_data",
+        OUTPUT_DIR=tmp_path / "off_out",
+        TEMP_DIR=tmp_path / "off_tmp",
+        SQLITE_DB_PATH=tmp_path / "off_data" / "opus.db",
+    )
+    svc_off = PipelineService(svc_settings)
+    svc_off.queue.enqueue(
+        clip_id="off-long-98",
+        video_path=str(_create_dummy_video(tmp_path / "off_long.mp4")),
+        title="Off Long 98",
+        viral_score=98.0,
+        duration=95.0,
+    )
+    svc_off.queue.enqueue(
+        clip_id="off-short-90",
+        video_path=str(_create_dummy_video(tmp_path / "off_short.mp4")),
+        title="Off Short 90",
+        viral_score=90.0,
+        duration=42.0,
+    )
+    first_off = svc_off.queue.claim_next_due(now=t0)
+    assert first_off is not None and first_off.clip_id == "off-long-98"
+
+
+def test_duplicate_normalized_title_guard_prevents_double_enqueue(tmp_path: Path) -> None:
+    queue = PublishQueue(tmp_path / "dedup_title.db")
+    t0 = datetime(2026, 4, 10, 14, 0, 0, tzinfo=timezone.utc)
+
+    first = queue.enqueue(
+        clip_id="clip-jamal-1",
+        video_path=str(_create_dummy_video(tmp_path / "j1.mp4")),
+        title="Jamal's Chaotic Stream Goodbye",
+        caption="Jamal's Chaotic Stream Goodbye",
+        dry_run=False,
+    )
+    assert queue.count_items() == 1
+
+    # Duplicate normalized title while 'pending' (even with different clip_id / case / punctuation) skips insert.
+    dup_pending = queue.enqueue(
+        clip_id="clip-jamal-2",
+        video_path=str(_create_dummy_video(tmp_path / "j2.mp4")),
+        title="  jamal’s chaotic   stream goodbye!! ",
+        caption="Different clip id variant",
+        dry_run=False,
+    )
+    assert dup_pending.job_id == first.job_id
+    assert queue.count_items() == 1
+
+    # Duplicate normalized title while 'publishing' skips insert.
+    queue.mark_publishing(
+        first.job_id,
+        external_post_id="zernio:j1",
+        platform_results={"youtube": {"status": "publishing", "post_id": "z1"}},
+        now=t0,
+    )
+    dup_publishing = queue.enqueue(
+        clip_id="clip-jamal-3",
+        video_path=str(_create_dummy_video(tmp_path / "j3.mp4")),
+        title="JAMALS CHAOTIC STREAM GOODBYE...",
+        dry_run=False,
+    )
+    assert dup_publishing.job_id == first.job_id
+    assert queue.count_items() == 1
+
+    # Duplicate normalized title while 'published' skips insert.
+    queue.mark_succeeded(
+        first.job_id,
+        external_post_id="zernio:j1",
+        dry_run=False,
+        platform_results={"youtube": {"status": "published", "post_id": "yt1"}},
+        now=t0 + timedelta(minutes=2),
+    )
+    dup_published = queue.enqueue(
+        clip_id="clip-jamal-4",
+        video_path=str(_create_dummy_video(tmp_path / "j4.mp4")),
+        title="jamal's chaotic stream goodbye?",
+        dry_run=False,
+    )
+    assert dup_published.job_id == first.job_id
+    assert queue.count_items() == 1
+
+    # Different title or failed prior item is allowed cleanly.
+    other = queue.enqueue(
+        clip_id="clip-other",
+        video_path=str(_create_dummy_video(tmp_path / "other.mp4")),
+        title="Brand New Clutch Moment",
+        dry_run=False,
+    )
+    assert other.job_id != first.job_id
+    queue.mark_failed_or_retry(other.job_id, error="hard failure", retryable=False, now=t0)
+    re_queued_after_fail = queue.enqueue(
+        clip_id="clip-other-retry",
+        video_path=str(_create_dummy_video(tmp_path / "other2.mp4")),
+        title="Brand New Clutch Moment!",
+        dry_run=False,
+    )
+    assert re_queued_after_fail.job_id != other.job_id
+    assert queue.count_items() == 3

@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     SAFETY_GATE_ENABLED: bool = True
     REQUIRE_MANUAL_APPROVAL: bool = False
     TRANSFORMATIVE_BRANDING: bool = True
+    PRIORITIZE_SHORT_CLIPS: bool = True
+    SHORT_CLIP_MAX_SECONDS: int = Field(default=55, ge=1)
 
     LLM_PRIMARY_PROVIDER: Literal["groq", "gemini"] = "groq"
 

@@ -376,7 +376,11 @@ class PipelineService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.settings.ensure_directories()
-        self.queue = PublishQueue(self.settings.SQLITE_DB_PATH)
+        self.queue = PublishQueue(
+            self.settings.SQLITE_DB_PATH,
+            prioritize_short_clips=self.settings.PRIORITIZE_SHORT_CLIPS,
+            short_clip_max_seconds=self.settings.SHORT_CLIP_MAX_SECONDS,
+        )
         self._lock = threading.RLock()
         self._publish_lock = threading.Lock()
         self._analytics_lock = threading.Lock()

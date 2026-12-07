@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -22,6 +23,16 @@ _PRIORITY_ORDER_SQL = (
     "created_at ASC, "
     "rowid ASC"
 )
+
+
+def _normalize_title_key(title: str | None) -> str:
+    """Normalize a clip title (lowercase, strip punctuation/whitespace) for duplicate checks."""
+    raw = str(title or "").strip().lower()
+    if not raw:
+        return ""
+    raw = re.sub(r"['\u2018\u2019`]", "", raw)
+    raw = re.sub(r"[^\w]+", " ", raw, flags=re.UNICODE).replace("_", " ")
+    return re.sub(r"\s+", " ", raw).strip()
 
 
 class PublishRetryConflictError(RuntimeError):
@@ -152,9 +163,17 @@ def _row_to_source_item(row: sqlite3.Row) -> SourceQueueItem:
 class PublishQueue:
     """Thread-safe SQLite persistent queue for clip publishing jobs."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        prioritize_short_clips: bool = True,
+        short_clip_max_seconds: int = 55,
+    ) -> None:
         self._is_memory = str(db_path) == ":memory:"
         self.db_path = Path(db_path) if not self._is_memory else Path(":memory:")
+        self._prioritize_short_clips = bool(prioritize_short_clips)
+        self._short_clip_max_seconds = max(1, int(short_clip_max_seconds))
         self._lock = threading.RLock()
         self._memory_conn: sqlite3.Connection | None = None
 
@@ -162,6 +181,20 @@ class PublishQueue:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._init_db()
+
+    def _priority_order_sql(self) -> str:
+        if not self._prioritize_short_clips:
+            return _PRIORITY_ORDER_SQL
+        cutoff = int(self._short_clip_max_seconds)
+        return (
+            "CASE WHEN status = 'partial' THEN 0 ELSE 1 END ASC, "
+            f"CASE WHEN duration IS NOT NULL AND duration > 0 AND duration <= {cutoff} THEN 0 ELSE 1 END ASC, "
+            "COALESCE(viral_score, 0.0) DESC, "
+            "CASE WHEN duration IS NULL THEN 1 ELSE 0 END ASC, "
+            "duration ASC, "
+            "created_at ASC, "
+            "rowid ASC"
+        )
 
     def _open_connection(self) -> sqlite3.Connection:
         target = ":memory:" if self._is_memory else str(self.db_path)
@@ -435,6 +468,23 @@ class PublishQueue:
                         conn.execute("COMMIT")
                         return _row_to_item(existing_by_clip)
 
+                    title_key = _normalize_title_key(title)
+                    if title_key:
+                        cand_rows = conn.execute(
+                            """
+                            SELECT * FROM publish_queue
+                            WHERE status IN ('published', 'publishing', 'pending')
+                              AND dry_run = ?
+                              AND TRIM(title) != ''
+                            ORDER BY created_at DESC, rowid DESC
+                            """,
+                            (1 if dry_run else 0,),
+                        ).fetchall()
+                        for cand_row in cand_rows:
+                            if _normalize_title_key(cand_row["title"]) == title_key:
+                                conn.execute("COMMIT")
+                                return _row_to_item(cand_row)
+
                 conn.execute(
                     """
                     INSERT INTO publish_queue (
@@ -499,13 +549,15 @@ class PublishQueue:
             return _row_to_item(row) if row is not None else None
 
     def list_items(self, limit: int = 50, status: str | None = None) -> list[PublishItem]:
-        """List queued publish items ordered newest-first."""
+        """List queued publish items (priority-ordered for active/pending statuses, newest-first otherwise)."""
         if limit <= 0:
             return []
+        order_sql = self._priority_order_sql()
         with self._connection() as conn:
             if status is not None:
+                row_order = order_sql if status in {"pending", "retry", "partial"} else "created_at DESC, rowid DESC"
                 rows = conn.execute(
-                    "SELECT * FROM publish_queue WHERE status = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    f"SELECT * FROM publish_queue WHERE status = ? ORDER BY {row_order} LIMIT ?",
                     (status, int(limit)),
                 ).fetchall()
             else:
@@ -519,12 +571,13 @@ class PublishQueue:
         """List active/pending/scheduled/partial/failed publish items in priority publish order."""
         if limit <= 0:
             return []
+        order_sql = self._priority_order_sql()
         with self._connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM publish_queue
                 WHERE status NOT IN ('published', 'dry_run', 'rejected')
-                ORDER BY {_PRIORITY_ORDER_SQL}
+                ORDER BY {order_sql}
                 LIMIT ?
                 """,
                 (int(limit),),
@@ -826,13 +879,14 @@ class PublishQueue:
         local_tz: tzinfo | None = None,
     ) -> PublisherState:
         state_row = conn.execute("SELECT * FROM publisher_state WHERE id = 1").fetchone()
+        order_sql = self._priority_order_sql()
         actionable_rows = conn.execute(
             f"""
             SELECT clip_id, status, next_retry_at, next_attempt_at
             FROM publish_queue
             WHERE status IN ('pending', 'retry')
                OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
-            ORDER BY {_PRIORITY_ORDER_SQL}
+            ORDER BY {order_sql}
             """
         ).fetchall()
 
@@ -1322,7 +1376,7 @@ class PublishQueue:
                         SELECT job_id, status FROM publish_queue
                         WHERE status IN ('pending', 'retry')
                            OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
-                        ORDER BY {_PRIORITY_ORDER_SQL}
+                        ORDER BY {self._priority_order_sql()}
                         LIMIT 1
                         """
                     ).fetchone()
@@ -1495,6 +1549,7 @@ class PublishQueue:
                     else None
                 )
 
+                order_sql = self._priority_order_sql()
                 if partial_only:
                     where_sql = (
                         "status = 'partial'"
@@ -1502,14 +1557,14 @@ class PublishQueue:
                         else "status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL"
                     )
                     rows = conn.execute(
-                        f"SELECT * FROM publish_queue WHERE {where_sql} ORDER BY {_PRIORITY_ORDER_SQL}"
+                        f"SELECT * FROM publish_queue WHERE {where_sql} ORDER BY {order_sql}"
                     ).fetchall()
                 elif ignore_schedule:
                     rows = conn.execute(
                         f"""
                         SELECT * FROM publish_queue
                         WHERE status IN ('pending', 'retry', 'partial')
-                        ORDER BY {_PRIORITY_ORDER_SQL}
+                        ORDER BY {order_sql}
                         """
                     ).fetchall()
                 else:
@@ -1518,7 +1573,7 @@ class PublishQueue:
                         SELECT * FROM publish_queue
                         WHERE status IN ('pending', 'retry')
                            OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
-                        ORDER BY {_PRIORITY_ORDER_SQL}
+                        ORDER BY {order_sql}
                         """
                     ).fetchall()
                 for row in rows:
@@ -1578,13 +1633,14 @@ class PublishQueue:
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                order_sql = self._priority_order_sql()
                 if include_retries:
                     next_row = conn.execute(
                         f"""
                         SELECT * FROM publish_queue
                         WHERE status IN ('pending', 'retry')
                            OR (status = 'partial' AND COALESCE(next_attempt_at, next_retry_at) IS NOT NULL)
-                        ORDER BY {_PRIORITY_ORDER_SQL}
+                        ORDER BY {order_sql}
                         LIMIT 1
                         """
                     ).fetchone()
@@ -1593,7 +1649,7 @@ class PublishQueue:
                         f"""
                         SELECT * FROM publish_queue
                         WHERE status = 'pending'
-                        ORDER BY {_PRIORITY_ORDER_SQL}
+                        ORDER BY {order_sql}
                         LIMIT 1
                         """
                     ).fetchone()
